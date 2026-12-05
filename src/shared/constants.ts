@@ -111,6 +111,7 @@ export const DEFAULT_SETTINGS = {
 } as const;
 
 export const CALL_CAP = 8;
+export const PLANNING_CONCURRENCY = 2;
 export const MAX_VERSIONS = 10;
 export const MAX_MEMORY_ENTRIES = 10;
 export const MAX_REFERENCE_FILES = 20;
@@ -164,7 +165,7 @@ export const UI_COPY = {
     temperature: 'Temperature',
     contextBudget: 'Context budget',
     maxOutput: 'Max output tokens',
-    requestTimeout: 'Request timeout (ms)',
+    requestTimeout: 'Idle timeout (ms)',
     pipelineTimeout: 'Pipeline timeout (ms)',
     preserveCommand: 'Preserve a leading /command',
     scene: 'Scene override',
@@ -256,7 +257,7 @@ export const UI_COPY = {
     temperature: 'Temperature',
     contextBudget: '上下文预算',
     maxOutput: '最大输出 tokens',
-    requestTimeout: '单请求超时（毫秒）',
+    requestTimeout: '无数据超时（毫秒）',
     pipelineTimeout: '全流程超时（毫秒）',
     preserveCommand: '保留首部 /命令',
     scene: '场景覆盖',

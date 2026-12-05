@@ -121,17 +121,24 @@ function createTimedSignal(signal: AbortSignal | undefined, timeoutMs: number): 
   signal: AbortSignal;
   cleanup: () => void;
   timedOut: () => boolean;
+  reset: () => void;
 } {
   const controller = new AbortController();
   let didTimeout = false;
-  const timeoutId = setTimeout(() => {
-    didTimeout = true;
-    controller.abort();
-  }, timeoutMs);
+  let timeoutId: ReturnType<typeof setTimeout>;
+  const arm = (): void => {
+    clearTimeout(timeoutId);
+    timeoutId = setTimeout(() => {
+      didTimeout = true;
+      controller.abort();
+    }, timeoutMs);
+  };
+  arm();
   const abort = () => controller.abort();
   signal?.addEventListener('abort', abort, { once: true });
   return {
     signal: controller.signal,
+    reset: arm,
     cleanup: () => {
       clearTimeout(timeoutId);
       signal?.removeEventListener('abort', abort);
@@ -200,7 +207,8 @@ function parseStreamDelta(payload: unknown): { delta: string; model?: string; do
 
 async function consumeSse(
   response: Response,
-  onDelta: (delta: string) => void
+  onDelta: (delta: string) => void,
+  onActivity: () => void
 ): Promise<CompletionResult> {
   if (!response.body) throw new ApiError('protocol', 'The provider returned an empty stream.');
   const reader = response.body.getReader();
@@ -232,6 +240,7 @@ async function consumeSse(
 
   while (true) {
     const { done, value } = await reader.read();
+    onActivity();
     buffer += decoder.decode(value ?? new Uint8Array(), { stream: !done });
     const events = buffer.split(/\r?\n\r?\n/);
     buffer = events.pop() ?? '';
@@ -336,7 +345,17 @@ export async function createChatCompletion(
       throw classifyHttpError(response.status, await readProviderError(response, config.apiKey));
     }
     if (options.stream) {
-      return await consumeSse(response, options.onDelta ?? (() => undefined));
+      try {
+        return await consumeSse(response, options.onDelta ?? (() => undefined), timed.reset);
+      } catch (error) {
+        if (timed.timedOut()) {
+          throw new ApiError('timeout', 'The request timed out.', { retryable: true });
+        }
+        if (timed.signal.aborted) {
+          throw new ApiError('cancelled', 'The request was cancelled.', { retryable: false });
+        }
+        throw error;
+      }
     }
     let payload: unknown;
     try {

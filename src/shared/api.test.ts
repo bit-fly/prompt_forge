@@ -10,6 +10,49 @@ import {
 } from './api';
 
 describe('API configuration helpers', () => {
+  function slowStreamResponse(
+    chunks: string[],
+    intervalMs: number,
+    stall: boolean,
+    signal?: AbortSignal
+  ): Response {
+    const encoder = new TextEncoder();
+    let index = 0;
+    let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const body = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        streamController = controller;
+        if (index < chunks.length) {
+          await new Promise((resolve) => setTimeout(resolve, intervalMs));
+          controller.enqueue(
+            encoder.encode(
+              `data: ${JSON.stringify({ choices: [{ delta: { content: chunks[index] } }] })}\n\n`
+            )
+          );
+          index += 1;
+          return;
+        }
+        if (stall) {
+          await new Promise((resolve) => setTimeout(resolve, 30));
+          return;
+        }
+        controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+        controller.close();
+      }
+    });
+    signal?.addEventListener('abort', () => {
+      try {
+        streamController?.error(new DOMException('Aborted', 'AbortError'));
+      } catch {
+        // the stream may already be closed
+      }
+    });
+    return new Response(body, {
+      status: 200,
+      headers: { 'Content-Type': 'text/event-stream' }
+    });
+  }
+
   it('normalizes a base URL without changing its path', () => {
     expect(normalizeBaseUrl(' https://api.example.com/v1/// ')).toBe('https://api.example.com/v1');
     expect(completionUrl('https://api.example.com/v1/')).toBe(
@@ -124,6 +167,39 @@ describe('API configuration helpers', () => {
     const fallbackBody = JSON.parse(String((fetchMock.mock.calls[1]?.[1] as RequestInit).body));
     expect(firstBody).toHaveProperty('temperature', 0);
     expect(fallbackBody).not.toHaveProperty('temperature');
+    vi.unstubAllGlobals();
+  });
+
+  it('keeps a slow stream alive as long as data keeps arriving', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init: RequestInit) =>
+        slowStreamResponse(['a', 'b', 'c', 'd'], 60, false, init.signal as AbortSignal)
+      )
+    );
+    const result = await createChatCompletion(
+      { baseUrl: 'https://api.example.com/v1', apiKey: 'test-key', model: 'slow-model' },
+      [{ role: 'user', content: 'Hello' }],
+      { stream: true, temperature: null, maxOutputTokens: 32, timeoutMs: 150 }
+    );
+    expect(result.content).toBe('abcd');
+    vi.unstubAllGlobals();
+  });
+
+  it('times out a stream that stops producing data', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init: RequestInit) =>
+        slowStreamResponse(['a'], 10, true, init.signal as AbortSignal)
+      )
+    );
+    await expect(
+      createChatCompletion(
+        { baseUrl: 'https://api.example.com/v1', apiKey: 'test-key', model: 'stalling-model' },
+        [{ role: 'user', content: 'Hello' }],
+        { stream: true, temperature: null, maxOutputTokens: 32, timeoutMs: 120 }
+      )
+    ).rejects.toMatchObject({ kind: 'timeout' });
     vi.unstubAllGlobals();
   });
 });

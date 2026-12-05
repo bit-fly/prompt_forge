@@ -1,7 +1,7 @@
 {
   "name": "prompt-forge-extension",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Prompt Forge - a tiered, semantic-preserving prompt optimizer for Chromium browsers.",
   "type": "module",
   "scripts": {

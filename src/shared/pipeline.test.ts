@@ -99,6 +99,10 @@ describe('prompt pipeline helpers', () => {
       scene: 'generic',
       confidence: 'low'
     });
+    expect(detectSceneHeuristic('制作一个three.js 沙漠暴力摩托html游戏，难度分三档')).toEqual({
+      scene: 'software',
+      confidence: 'high'
+    });
   });
 
   it('selects recent memory in the tier-specific windows', () => {

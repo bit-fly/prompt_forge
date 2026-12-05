@@ -170,7 +170,7 @@ export function createApp(root: HTMLElement, surface: Surface): void {
                 </div>
                 <div class="status-row surface-status">
                   <span class="status-label" data-copy="statusReady"></span>
-                  <span id="callCap" class="meta-label">${CALL_CAP} calls max</span>
+                  <span id="callCap" class="meta-label"></span>
                 </div>
               </div>
               <div class="tier-selector">
@@ -480,6 +480,7 @@ export function createApp(root: HTMLElement, surface: Surface): void {
     }
     select.value = selectedTier;
     byId('tierDescription').textContent = TIER_DEFINITIONS[selectedTier].description[uiLanguage()];
+    byId('callCap').textContent = TIER_DEFINITIONS[selectedTier].calls[uiLanguage()];
   }
 
   function resizeEditors(): void {
@@ -644,8 +645,15 @@ export function createApp(root: HTMLElement, surface: Surface): void {
     }
 
     if (!run) return;
+    const activeStage = run.stages.find((stage) => stage.status === 'running');
     byId('progressTitle').textContent =
-      run.status === 'running' ? copy('statusRunning') : run.status === 'succeeded' ? copy('statusDone') : run.status;
+      run.status === 'running'
+        ? activeStage
+          ? `${stageLabel(activeStage)} · ${formatElapsed(activeStage.startedAt)}`
+          : copy('statusRunning')
+        : run.status === 'succeeded'
+          ? copy('statusDone')
+          : run.status;
     byId('progressElapsed').textContent = formatElapsed(run.startedAt);
     const stageList = byId('stageList');
     stageList.replaceChildren();
@@ -653,6 +661,9 @@ export function createApp(root: HTMLElement, surface: Surface): void {
       const chip = document.createElement('span');
       chip.className = 'stage-chip';
       chip.dataset.status = stage.status;
+      chip.title = stage.elapsedMs
+        ? `${stageLabel(stage)} · ${Math.max(0, Math.round(stage.elapsedMs / 1000))}s`
+        : stageLabel(stage);
       const dot = document.createElement('span');
       dot.className = 'stage-dot';
       const label = document.createElement('span');

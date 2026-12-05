@@ -27,13 +27,21 @@ interface FetchCall {
   stream: boolean;
 }
 
+interface ProviderCall {
+  stage: string;
+  start: number;
+  end: number;
+}
+
 function mockProvider(options: {
   finalChunks: string[];
   repairChunks?: string[];
   reviseChunks?: string[];
+  delayMs?: number;
   stagePayloads?: Record<string, unknown>;
 }) {
   const calls: FetchCall[] = [];
+  const timeline: ProviderCall[] = [];
   const fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
     const body = JSON.parse(String(init.body)) as {
       stream?: boolean;
@@ -49,6 +57,10 @@ function mockProvider(options: {
         : system.includes('review issues')
           ? 'revise'
           : 'final';
+    const start = Date.now();
+    if (options.delayMs) {
+      await new Promise((resolve) => setTimeout(resolve, options.delayMs));
+    }
     const chunks =
       stage === 'format-repair'
         ? (options.repairChunks ?? options.finalChunks)
@@ -56,6 +68,7 @@ function mockProvider(options: {
           ? (options.reviseChunks ?? options.finalChunks)
           : options.finalChunks;
     calls.push({ stage, stream: Boolean(body.stream) });
+    timeline.push({ stage, start, end: Date.now() });
     if (body.stream) return sseResponse(chunks);
     if (isPlanning) {
       const payload = options.stagePayloads?.[stage] ?? { ok: true };
@@ -64,7 +77,7 @@ function mockProvider(options: {
     return jsonCompletion(chunks.join(''));
   });
   vi.stubGlobal('fetch', fetchMock);
-  return { calls, fetchMock };
+  return { calls, timeline, fetchMock };
 }
 
 function stubChromeStorage(): void {
@@ -261,5 +274,35 @@ describe('executeOptimization', () => {
     expect(calls.some((call) => call.stage === 'self-review')).toBe(true);
     expect(calls.some((call) => call.stage === 'revise')).toBe(false);
     expect(result.output).toBe(publishText('draft'));
+  });
+
+  it('overlaps independent planning calls instead of running them back to back', async () => {
+    stubChromeStorage();
+    const { timeline } = mockProvider({ finalChunks: ['Advanced result'], delayMs: 120 });
+    const session: SessionState = {
+      ...makeSession('整理这段内容并列出要点'),
+      memory: [
+        { id: 'm1', tier: 'advanced', input: '旧输入', output: '旧输出', createdAt: 3 },
+        { id: 'm2', tier: 'advanced', input: '更旧', output: '更旧输出', createdAt: 2 },
+        { id: 'm3', tier: 'advanced', input: '最旧', output: '最旧输出', createdAt: 1 }
+      ],
+      references: [
+        {
+          id: 'file-1',
+          name: 'notes.md',
+          content: '# Notes\n\n整理要点的方法。',
+          size: 24,
+          type: 'text/markdown',
+          addedAt: 1
+        }
+      ]
+    };
+    await executeOptimization(makeRequest({ tier: 'advanced', session }));
+    const selection = timeline.find((call) => call.stage === 'context-selection');
+    const analysis = timeline.find((call) => call.stage === 'task-analysis');
+    expect(selection).toBeDefined();
+    expect(analysis).toBeDefined();
+    expect(selection!.start).toBeLessThan(analysis!.end);
+    expect(analysis!.start).toBeLessThan(selection!.end);
   });
 });

@@ -53,7 +53,7 @@ Prompt Forge sends `POST {Base URL}/chat/completions`. HTTPS is required for rem
 
 ## Implementation notes
 
-The pipeline uses local language and scene detection, protected leading-command handling, structure-aware reference chunking, keyword pre-filtering, one merged memory/reference selection call whose result is cached per unchanged context, bounded context, deterministic required-element coverage and Publish contract checks, an independent Publish review call with a conditional revision, and one optional format-repair call. Intermediate planning calls use JSON; only the final Markdown stage streams, and progress updates are throttled.
+The pipeline uses local language and scene detection, protected leading-command handling, structure-aware reference chunking, keyword pre-filtering, one merged memory/reference selection call whose result is cached per unchanged context, bounded context, deterministic required-element coverage and Publish contract checks, an independent Publish review call with a conditional revision, and one optional format-repair call. Intermediate planning calls use JSON; only the final Markdown stage streams, and progress updates are throttled. Independent planning stages overlap with a small concurrency window instead of running their round trips back to back, and the request timeout is an idle timeout, so a long streaming answer stays alive as long as data keeps arriving.
 
 The tiered behavior was independently reimplemented from the publicly described ideas in [Fishsb/dsh-prompt-enhancer](https://github.com/Fishsb/dsh-prompt-enhancer). This project does not copy that repository's source code or prompt text.
 

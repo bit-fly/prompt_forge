@@ -58,7 +58,7 @@ export interface SceneDetection {
 }
 
 const SOFTWARE_HINTS =
-  /(?:api|sdk|http|json|sql|css|html|代码|函数|接口|数据库|前端|后端|组件|部署|脚本|插件|算法|程序|开发|软件|工程|框架|服务端|客户端|网页|网站|应用|仓库|调试)/giu;
+  /(?:api|sdk|http|json|sql|css|html|html5|javascript|typescript|webgl|three|canvas|shader|glsl|vue|react|python|java|rust|golang|js|代码|函数|接口|数据库|前端|后端|组件|部署|脚本|插件|算法|程序|开发|软件|工程|框架|服务端|客户端|网页|网站|应用|仓库|调试)/giu;
 const GAME_HINTS =
   /(?:游戏|关卡|玩家|角色|副本|电竞|剧情|怪物|装备|技能|竞技|通关|gameplay|quest|npc|角色扮演|卡牌|射击|回合制)/giu;
 

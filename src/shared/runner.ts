@@ -1,5 +1,5 @@
 import { ApiError, createChatCompletion, isTransientError, parseJsonObject, type ApiConfig } from './api';
-import { CALL_CAP, MAX_MEMORY_ENTRIES, TIER_DEFINITIONS } from './constants';
+import { CALL_CAP, MAX_MEMORY_ENTRIES, PLANNING_CONCURRENCY, TIER_DEFINITIONS } from './constants';
 import {
   buildPipelinePlan,
   createRunState,
@@ -283,7 +283,49 @@ export async function executeOptimization(request: RunRequest): Promise<RunResul
   try {
     run.status = 'running';
     await update();
-    for (const stage of plan.stages) {
+    const planningStages = plan.stages.filter((stage) => stage.id !== 'final');
+    const finalStage = plan.stages.find((stage) => stage.id === 'final');
+
+    const planningContext = (): PromptContext => ({
+      tier,
+      input: currentBody,
+      baseline: session.baselineInput || source,
+      memory: allMemory,
+      references: prefilterReferenceChunks(allReferences, currentBody),
+      outputLanguage: detectedLanguage,
+      scene,
+      globalExtraInstruction: settings.globalExtraInstruction,
+      sessionExtraInstruction: session.sessionExtraInstruction,
+      analysis
+    });
+
+    const applyStageResult = (
+      stageId: string,
+      json: Record<string, unknown>,
+      referenceCandidates: ReferenceChunk[]
+    ): void => {
+      if (stageId === 'scene-intent') {
+        scene = session.sceneOverride === 'auto' ? sceneFromJson(json) : session.sceneOverride;
+        analysis = { ...analysis, scene, developmentIntent: json.developmentIntent === true };
+        run.detectedScene = scene;
+      } else if (stageId === 'memory-relevance') {
+        selectedMemory = selectMemoryByIds(idsFromJson(json, 'includeIds'), allMemory);
+        analysis = { ...analysis, memorySelection: json };
+      } else if (stageId === 'context-selection') {
+        selectedMemory = selectMemoryByIds(idsFromJson(json, 'memoryIncludeIds'), allMemory);
+        selectedReferences = withContextBudget(
+          selectReferencesByIds(idsFromJson(json, 'referenceIncludeIds'), referenceCandidates),
+          selectedMemory,
+          currentBody,
+          settings.contextBudget
+        );
+        analysis = { ...analysis, contextSelection: json };
+      } else {
+        analysis = { ...analysis, [stageId]: json };
+      }
+    };
+
+    const runPlanningStage = async (stage: PipelineStagePlan): Promise<void> => {
       checkAborted(signal);
       if (Date.now() > pipelineDeadline) {
         throw new ApiError('timeout', 'The optimization pipeline timed out.', { retryable: false });
@@ -291,163 +333,6 @@ export async function executeOptimization(request: RunRequest): Promise<RunResul
       markStage(run, stage.id, 'running');
       await update();
 
-      if (stage.id === 'final') {
-        const context: PromptContext = {
-          tier,
-          input: currentBody,
-          baseline: session.baselineInput || source,
-          memory: selectedMemory,
-          references: withContextBudget(
-            selectedReferences,
-            selectedMemory,
-            currentBody,
-            settings.contextBudget
-          ),
-          outputLanguage: detectedLanguage,
-          scene,
-          globalExtraInstruction: settings.globalExtraInstruction,
-          sessionExtraInstruction: session.sessionExtraInstruction,
-          analysis
-        };
-        let partial = '';
-        const finalResult = await callStage(
-          stage,
-          [
-            { role: 'system', content: buildFinalSystemPrompt(context) },
-            { role: 'user', content: buildFinalUserMessage(context) }
-          ],
-          settings.stream,
-          (delta) => {
-            partial += delta;
-            run.output = partial;
-            scheduleUpdate();
-          }
-        );
-        const candidate = prefixSplit.prefix ? `${prefixSplit.prefix} ${finalResult.trim()}` : finalResult.trim();
-        let accepted = candidate;
-        run.output = candidate;
-        const validation = validateFinalOutput(tier, candidate, currentBody);
-        let missingElements = validation.missingElements;
-        if (!validation.valid) {
-          const repairStage: PipelineStagePlan = {
-            id: 'format-repair',
-            kind: 'final',
-            label: { zh: '修复输出', en: 'Repair output' }
-          };
-          run.stages.push({ id: repairStage.id, label: repairStage.label.en, status: 'pending' });
-          markStage(run, repairStage.id, 'running');
-          await update();
-          partial = '';
-          const repaired = await callStage(
-            repairStage,
-            buildRepairMessages(context, candidate, validation.issues),
-            settings.stream,
-            (delta) => {
-              partial += delta;
-              run.output = partial;
-              scheduleUpdate();
-            }
-          );
-          const repairedCandidate = prefixSplit.prefix
-            ? `${prefixSplit.prefix} ${repaired.trim()}`
-            : repaired.trim();
-          const repairedValidation = validateFinalOutput(tier, repairedCandidate, currentBody);
-          if (repairedValidation.formatIssues.length) {
-            throw new ApiError(
-              'protocol',
-              `The model output did not satisfy the ${tier} contract: ${repairedValidation.formatIssues.join(' ')}`,
-              { retryable: false }
-            );
-          }
-          missingElements = repairedValidation.missingElements;
-          accepted = repairedCandidate;
-          run.output = accepted;
-          markStage(run, repairStage.id, 'done');
-        }
-        if (missingElements.length) run.warning = missingElements.slice(0, 8).join(', ');
-        if (tier === 'publish') {
-          const reviewStage: PipelineStagePlan = {
-            id: 'self-review',
-            kind: 'json',
-            label: { zh: '评审终稿', en: 'Review final output' }
-          };
-          run.stages.push({ id: reviewStage.id, label: reviewStage.label.en, status: 'pending' });
-          markStage(run, reviewStage.id, 'running');
-          await update();
-          const reviewPayload = JSON.stringify({
-            output: accepted,
-            deterministicReport: validateFinalOutput(tier, accepted, currentBody).issues
-          });
-          const reviewText = await callStage(
-            reviewStage,
-            buildJsonStageMessages(reviewStage.id, context, reviewPayload),
-            false
-          );
-          const review = parseJsonObject(reviewText);
-          const issues: ReviewIssue[] = (Array.isArray(review.issues) ? review.issues : []).filter(
-            (issue): issue is ReviewIssue => Boolean(issue) && typeof issue === 'object'
-          );
-          markStage(run, reviewStage.id, 'done');
-          await update();
-
-          if (issues.length) {
-            const reviseStage: PipelineStagePlan = {
-              id: 'revise',
-              kind: 'final',
-              label: { zh: '修订终稿', en: 'Revise output' }
-            };
-            run.stages.push({ id: reviseStage.id, label: reviseStage.label.en, status: 'pending' });
-            markStage(run, reviseStage.id, 'running');
-            await update();
-            let revisePartial = '';
-            const revised = await callStage(
-              reviseStage,
-              buildReviseMessages(context, accepted, issues),
-              settings.stream,
-              (delta) => {
-                revisePartial += delta;
-                run.output = revisePartial;
-                scheduleUpdate();
-              }
-            );
-            const revisedCandidate = prefixSplit.prefix
-              ? `${prefixSplit.prefix} ${revised.trim()}`
-              : revised.trim();
-            const revisedValidation = validateFinalOutput(tier, revisedCandidate, currentBody);
-            if (revisedValidation.formatIssues.length) {
-              throw new ApiError(
-                'protocol',
-                `The revised output did not satisfy the ${tier} contract: ${revisedValidation.formatIssues.join(' ')}`,
-                { retryable: false }
-              );
-            }
-            if (revisedValidation.coverageIssues.length) {
-              run.warning = revisedValidation.missingElements.slice(0, 8).join(', ');
-            }
-            accepted = revisedCandidate;
-            run.output = accepted;
-            markStage(run, reviseStage.id, 'done');
-            await update();
-          }
-        }
-        markStage(run, stage.id, 'done');
-        await update();
-        continue;
-      }
-
-      const context: PromptContext = {
-        tier,
-        input: currentBody,
-        baseline: session.baselineInput || source,
-        memory: allMemory,
-        references: prefilterReferenceChunks(allReferences, currentBody),
-        outputLanguage: detectedLanguage,
-        scene,
-        globalExtraInstruction: settings.globalExtraInstruction,
-        sessionExtraInstruction: session.sessionExtraInstruction,
-        analysis
-      };
-      const candidateText = stageCandidateText(stage, allMemory, context.references, analysis);
       if (stage.id === 'scene-intent') {
         const heuristic = detectSceneHeuristic(currentBody);
         if (heuristic.confidence === 'high') {
@@ -456,9 +341,12 @@ export async function executeOptimization(request: RunRequest): Promise<RunResul
           run.detectedScene = scene;
           markStage(run, stage.id, 'skipped');
           await update();
-          continue;
+          return;
         }
       }
+
+      const context = planningContext();
+      const candidateText = stageCandidateText(stage, allMemory, context.references, analysis);
       const cacheKey = fnv1aHash(
         JSON.stringify([
           stage.id,
@@ -480,29 +368,189 @@ export async function executeOptimization(request: RunRequest): Promise<RunResul
         json = parseJsonObject(jsonText);
         await setStageCache(cacheKey, json);
       }
-      if (stage.id === 'scene-intent') {
-        scene = session.sceneOverride === 'auto' ? sceneFromJson(json) : session.sceneOverride;
-        analysis = { ...analysis, scene, developmentIntent: json.developmentIntent === true };
-        run.detectedScene = scene;
-      } else if (stage.id === 'memory-relevance') {
-        selectedMemory = selectMemoryByIds(idsFromJson(json, 'includeIds'), allMemory);
-        analysis = { ...analysis, memorySelection: json };
-      } else if (stage.id === 'context-selection') {
-        selectedMemory = selectMemoryByIds(idsFromJson(json, 'memoryIncludeIds'), allMemory);
-        selectedReferences = withContextBudget(
-          selectReferencesByIds(idsFromJson(json, 'referenceIncludeIds'), context.references),
+      applyStageResult(stage.id, json, context.references);
+      markStage(run, stage.id, 'done');
+      await update();
+    };
+
+    // Planning stages are independent model calls, so overlap them instead of
+    // paying their round trips back to back.
+    const runPlanningStages = async (stages: PipelineStagePlan[]): Promise<void> => {
+      let cursor = 0;
+      let failure: unknown;
+      const worker = async (): Promise<void> => {
+        while (cursor < stages.length && !failure) {
+          const stage = stages[cursor];
+          cursor += 1;
+          try {
+            await runPlanningStage(stage);
+          } catch (error) {
+            failure = error;
+            throw error;
+          }
+        }
+      };
+      const workers = Array.from(
+        { length: Math.min(PLANNING_CONCURRENCY, stages.length) },
+        () => worker()
+      );
+      await Promise.all(workers);
+    };
+
+    const runFinalStage = async (stage: PipelineStagePlan): Promise<void> => {
+      checkAborted(signal);
+      if (Date.now() > pipelineDeadline) {
+        throw new ApiError('timeout', 'The optimization pipeline timed out.', { retryable: false });
+      }
+      markStage(run, stage.id, 'running');
+      await update();
+      const context: PromptContext = {
+        tier,
+        input: currentBody,
+        baseline: session.baselineInput || source,
+        memory: selectedMemory,
+        references: withContextBudget(
+          selectedReferences,
           selectedMemory,
           currentBody,
           settings.contextBudget
+        ),
+        outputLanguage: detectedLanguage,
+        scene,
+        globalExtraInstruction: settings.globalExtraInstruction,
+        sessionExtraInstruction: session.sessionExtraInstruction,
+        analysis
+      };
+      let partial = '';
+      const finalResult = await callStage(
+        stage,
+        [
+          { role: 'system', content: buildFinalSystemPrompt(context) },
+          { role: 'user', content: buildFinalUserMessage(context) }
+        ],
+        settings.stream,
+        (delta) => {
+          partial += delta;
+          run.output = partial;
+          scheduleUpdate();
+        }
+      );
+      const candidate = prefixSplit.prefix ? `${prefixSplit.prefix} ${finalResult.trim()}` : finalResult.trim();
+      let accepted = candidate;
+      run.output = candidate;
+      const validation = validateFinalOutput(tier, candidate, currentBody);
+      let missingElements = validation.missingElements;
+      if (!validation.valid) {
+        const repairStage: PipelineStagePlan = {
+          id: 'format-repair',
+          kind: 'final',
+          label: { zh: '修复输出', en: 'Repair output' }
+        };
+        run.stages.push({ id: repairStage.id, label: repairStage.label.en, status: 'pending' });
+        markStage(run, repairStage.id, 'running');
+        await update();
+        partial = '';
+        const repaired = await callStage(
+          repairStage,
+          buildRepairMessages(context, candidate, validation.issues),
+          settings.stream,
+          (delta) => {
+            partial += delta;
+            run.output = partial;
+            scheduleUpdate();
+          }
         );
-        analysis = { ...analysis, contextSelection: json };
-      } else {
-        analysis = { ...analysis, [stage.id]: json };
+        const repairedCandidate = prefixSplit.prefix
+          ? `${prefixSplit.prefix} ${repaired.trim()}`
+          : repaired.trim();
+        const repairedValidation = validateFinalOutput(tier, repairedCandidate, currentBody);
+        if (repairedValidation.formatIssues.length) {
+          throw new ApiError(
+            'protocol',
+            `The model output did not satisfy the ${tier} contract: ${repairedValidation.formatIssues.join(' ')}`,
+            { retryable: false }
+          );
+        }
+        missingElements = repairedValidation.missingElements;
+        accepted = repairedCandidate;
+        run.output = accepted;
+        markStage(run, repairStage.id, 'done');
+      }
+      if (missingElements.length) run.warning = missingElements.slice(0, 8).join(', ');
+      if (tier === 'publish') {
+        const reviewStage: PipelineStagePlan = {
+          id: 'self-review',
+          kind: 'json',
+          label: { zh: '评审终稿', en: 'Review final output' }
+        };
+        run.stages.push({ id: reviewStage.id, label: reviewStage.label.en, status: 'pending' });
+        markStage(run, reviewStage.id, 'running');
+        await update();
+        const reviewPayload = JSON.stringify({
+          output: accepted,
+          deterministicReport: validateFinalOutput(tier, accepted, currentBody).issues
+        });
+        const reviewText = await callStage(
+          reviewStage,
+          buildJsonStageMessages(reviewStage.id, context, reviewPayload),
+          false
+        );
+        const review = parseJsonObject(reviewText);
+        const issues: ReviewIssue[] = (Array.isArray(review.issues) ? review.issues : []).filter(
+          (issue): issue is ReviewIssue => Boolean(issue) && typeof issue === 'object'
+        );
+        markStage(run, reviewStage.id, 'done');
+        await update();
+
+        if (issues.length) {
+          const reviseStage: PipelineStagePlan = {
+            id: 'revise',
+            kind: 'final',
+            label: { zh: '修订终稿', en: 'Revise output' }
+          };
+          run.stages.push({ id: reviseStage.id, label: reviseStage.label.en, status: 'pending' });
+          markStage(run, reviseStage.id, 'running');
+          await update();
+          let revisePartial = '';
+          const revised = await callStage(
+            reviseStage,
+            buildReviseMessages(context, accepted, issues),
+            settings.stream,
+            (delta) => {
+              revisePartial += delta;
+              run.output = revisePartial;
+              scheduleUpdate();
+            }
+          );
+          const revisedCandidate = prefixSplit.prefix
+            ? `${prefixSplit.prefix} ${revised.trim()}`
+            : revised.trim();
+          const revisedValidation = validateFinalOutput(tier, revisedCandidate, currentBody);
+          if (revisedValidation.formatIssues.length) {
+            throw new ApiError(
+              'protocol',
+              `The revised output did not satisfy the ${tier} contract: ${revisedValidation.formatIssues.join(' ')}`,
+              { retryable: false }
+            );
+          }
+          if (revisedValidation.coverageIssues.length) {
+            run.warning = revisedValidation.missingElements.slice(0, 8).join(', ');
+          }
+          accepted = revisedCandidate;
+          run.output = accepted;
+          markStage(run, reviseStage.id, 'done');
+          await update();
+        }
       }
       markStage(run, stage.id, 'done');
       await update();
-    }
+    };
 
+    const sceneStage = planningStages.find((stage) => stage.id === 'scene-intent');
+    const remainingPlanningStages = planningStages.filter((stage) => stage.id !== 'scene-intent');
+    if (sceneStage) await runPlanningStage(sceneStage);
+    await runPlanningStages(remainingPlanningStages);
+    if (finalStage) await runFinalStage(finalStage);
     const output = run.output?.trim();
     if (!output) throw new ApiError('protocol', 'The pipeline completed without a result.');
     run.status = 'succeeded';
@@ -540,6 +588,8 @@ export async function executeOptimization(request: RunRequest): Promise<RunResul
     await update();
     return { output, session, run };
   } catch (error) {
+    // Stop sibling planning calls that are still in flight.
+    pipelineController.abort();
     if (pipelineTimedOut) {
       error = new ApiError('timeout', 'The optimization pipeline timed out.', { retryable: false });
     }
@@ -549,6 +599,9 @@ export async function executeOptimization(request: RunRequest): Promise<RunResul
     } else {
       run.status = 'failed';
       run.error = error instanceof Error ? error.message : 'The optimization failed.';
+    }
+    for (const stage of run.stages) {
+      if (stage.status === 'running') stage.status = 'failed';
     }
     run.currentStageId = undefined;
     run.updatedAt = Date.now();
