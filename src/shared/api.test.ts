@@ -66,9 +66,14 @@ describe('API configuration helpers', () => {
     expect(validateBaseUrl('http://api.example.com/v1').valid).toBe(false);
   });
 
-  it('parses plain and fenced JSON objects', () => {
+  it('parses plain, fenced, thinking-prefixed, and commentary-wrapped JSON objects', () => {
     expect(parseJsonObject('{"includeIds":["one"]}')).toEqual({ includeIds: ['one'] });
     expect(parseJsonObject('```json\n{"scene":"software"}\n```')).toEqual({ scene: 'software' });
+    expect(parseJsonObject('<think>analyzing...</think>\n{"scene":"product","reason":"PRD"}')).toEqual({
+      scene: 'product',
+      reason: 'PRD'
+    });
+    expect(parseJsonObject('Result:\n{"scene":"writing"}\nDone.')).toEqual({ scene: 'writing' });
   });
 
   it('redacts bearer credentials and key-like values', () => {
@@ -200,6 +205,88 @@ describe('API configuration helpers', () => {
         { stream: true, temperature: null, maxOutputTokens: 32, timeoutMs: 120 }
       )
     ).rejects.toMatchObject({ kind: 'timeout' });
+    vi.unstubAllGlobals();
+  });
+
+  it('emits reasoning and content activity events during SSE streaming', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(
+          'data: {"choices":[{"delta":{"reasoning_content":"step 1"}}]}\n\n' +
+            'data: {"choices":[{"delta":{"content":"Final answer"}}]}\n\n' +
+            'data: [DONE]\n\n',
+          { status: 200, headers: { 'Content-Type': 'text/event-stream' } }
+        )
+      )
+    );
+    const activities: string[] = [];
+    const result = await createChatCompletion(
+      { baseUrl: 'https://api.example.com/v1', apiKey: 'test-key', model: 'deepseek-flash' },
+      [{ role: 'user', content: 'Hello' }],
+      {
+        stream: true,
+        temperature: null,
+        maxOutputTokens: 64,
+        timeoutMs: 1_000,
+        onActivity: (kind) => activities.push(kind)
+      }
+    );
+    expect(result.content).toBe('Final answer');
+    expect(activities).toEqual(['reasoning', 'content']);
+    vi.unstubAllGlobals();
+  });
+
+  it('streams single-newline SSE lines immediately and falls back when a stream request returns JSON', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(
+          'data: {"choices":[{"delta":{"content":"Part 1"}}]}\n' +
+            'data: {"choices":[{"delta":{"content":" Part 2"}}]}\n' +
+            'data: [DONE]\n',
+          { status: 200, headers: { 'Content-Type': 'text/event-stream' } }
+        )
+      )
+    );
+    const deltas: string[] = [];
+    const streamed = await createChatCompletion(
+      { baseUrl: 'https://api.example.com/v1', apiKey: 'test-key', model: 'deepseek-flash' },
+      [{ role: 'user', content: 'Hello' }],
+      {
+        stream: true,
+        temperature: null,
+        maxOutputTokens: 64,
+        timeoutMs: 1_000,
+        onDelta: (delta) => deltas.push(delta)
+      }
+    );
+    expect(streamed.content).toBe('Part 1 Part 2');
+    expect(deltas).toEqual(['Part 1', ' Part 2']);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ choices: [{ message: { content: 'JSON fallback' } }] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        })
+      )
+    );
+    const jsonDeltas: string[] = [];
+    const fallback = await createChatCompletion(
+      { baseUrl: 'https://api.example.com/v1', apiKey: 'test-key', model: 'deepseek-flash' },
+      [{ role: 'user', content: 'Hello' }],
+      {
+        stream: true,
+        temperature: null,
+        maxOutputTokens: 64,
+        timeoutMs: 1_000,
+        onDelta: (delta) => jsonDeltas.push(delta)
+      }
+    );
+    expect(fallback.content).toBe('JSON fallback');
+    expect(jsonDeltas).toEqual(['JSON fallback']);
     vi.unstubAllGlobals();
   });
 });

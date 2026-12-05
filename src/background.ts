@@ -15,11 +15,12 @@ import {
   saveSettings,
   setAuthorizedOrigin
 } from './shared/storage';
-import type { FullSettings, PersistedSettings, PublicState, SessionState } from './shared/types';
+import type { FullSettings, PersistedSettings, PublicState, RunState, SessionState } from './shared/types';
 
 const ports = new Set<chrome.runtime.Port>();
 let activeRunId: string | undefined;
 let activeController: AbortController | undefined;
+let activeRunSnapshot: RunState | undefined;
 let startingRun = false;
 const discardedRuns = new Set<string>();
 
@@ -40,8 +41,17 @@ function broadcast(message: ServerMessage): void {
   ports.forEach((port) => post(port, message));
 }
 
-async function broadcastState(): Promise<PublicState> {
+async function currentPublicState(): Promise<PublicState> {
   const state = await getPublicState();
+  if (activeController && activeRunSnapshot && !discardedRuns.has(activeRunSnapshot.id)) {
+    state.session = { ...state.session, lastRun: structuredClone(activeRunSnapshot) };
+    state.running = activeRunSnapshot.status === 'running';
+  }
+  return state;
+}
+
+async function broadcastState(): Promise<PublicState> {
+  const state = await currentPublicState();
   broadcast({ type: 'state', state });
   return state;
 }
@@ -110,25 +120,58 @@ async function handleStartRun(
     throw new ApiError('configuration', 'An optimization is already running.');
   }
   startingRun = true;
+  let settings: PersistedSettings;
+  let apiKey: string;
+  let runId: string;
+  let controller: AbortController;
   try {
-    const settings = await getSettings();
-    const apiKey = await getApiKey(settings);
+    settings = await getSettings();
+    apiKey = await getApiKey(settings);
     if (!apiKey) throw new ApiError('configuration', 'Add an API Key before optimizing.');
     if (!settings.baseUrl || !settings.model) {
       throw new ApiError('configuration', 'Add a Base URL and Model before optimizing.');
     }
     await ensureOriginPermission(settings.baseUrl);
-    const runId = crypto.randomUUID();
+    runId = crypto.randomUUID();
+    controller = new AbortController();
     activeRunId = runId;
-    activeController = new AbortController();
+    activeController = controller;
+    activeRunSnapshot = undefined;
+  } finally {
+    startingRun = false;
+  }
 
-    const onUpdate = async (run: NonNullable<PublicState['session']['lastRun']>) => {
-      if (discardedRuns.has(run.id)) return;
+  let lastPersistedAt = 0;
+  let lastStageSignature = '';
+  let persistChain: Promise<void> = Promise.resolve();
+
+  const onUpdate = async (run: NonNullable<PublicState['session']['lastRun']>) => {
+    if (discardedRuns.has(run.id)) return;
+    activeRunSnapshot = structuredClone(run);
+    broadcast({ type: 'run-state', run });
+
+    const signature = `${run.status}:${run.phase ?? ''}:${run.stages
+      .map((stage) => `${stage.id}=${stage.status}`)
+      .join(',')}`;
+    const now = Date.now();
+    const shouldPersist =
+      run.status !== 'running' ||
+      signature !== lastStageSignature ||
+      now - lastPersistedAt >= 1_500;
+    if (!shouldPersist) return;
+
+    lastStageSignature = signature;
+    lastPersistedAt = now;
+    const snapshot = structuredClone(run);
+    persistChain = persistChain.then(async () => {
+      if (discardedRuns.has(snapshot.id)) return;
       const session = await getSession();
-      await saveSession({ ...session, lastRun: run });
-      broadcast({ type: 'run-state', run });
-    };
+      await saveSession({ ...session, lastRun: snapshot });
+    });
+    if (run.status !== 'running') await persistChain;
+  };
 
+  void (async () => {
     try {
       const result = await executeOptimization({
         runId,
@@ -137,15 +180,19 @@ async function handleStartRun(
         settings,
         apiKey,
         onUpdate,
-        signal: activeController.signal
+        signal: controller.signal
       });
+      await persistChain;
       if (!discardedRuns.has(runId)) {
         await saveSession(result.session);
+        activeRunSnapshot = undefined;
         await broadcastState();
         broadcast({ type: 'toast', level: 'success', message: 'Optimization complete.' });
       }
     } catch (error) {
+      await persistChain;
       if (!discardedRuns.has(runId)) {
+        activeRunSnapshot = undefined;
         await broadcastState();
         if (!(error instanceof ApiError && error.kind === 'cancelled')) {
           broadcast({ type: 'toast', level: 'error', message: messageForError(error) });
@@ -153,18 +200,19 @@ async function handleStartRun(
       }
     } finally {
       discardedRuns.delete(runId);
-      activeRunId = undefined;
-      activeController = undefined;
+      if (activeRunId === runId) {
+        activeRunId = undefined;
+        activeController = undefined;
+        activeRunSnapshot = undefined;
+      }
     }
-  } finally {
-    startingRun = false;
-  }
+  })();
 }
 
 async function handleMessage(message: ClientMessage): Promise<MessageResponse> {
   switch (message.type) {
     case 'get-state':
-      return { ok: true, state: await getPublicState() };
+      return { ok: true, state: await currentPublicState() };
     case 'save-settings':
       return {
         ok: true,
@@ -191,10 +239,7 @@ async function handleMessage(message: ClientMessage): Promise<MessageResponse> {
       await broadcastState();
       return { ok: true };
     case 'start-run':
-      void handleStartRun(message.tier, message.session).catch((error) => {
-        broadcast({ type: 'toast', level: 'error', message: messageForError(error) });
-        void broadcastState();
-      });
+      await handleStartRun(message.tier, message.session);
       return { ok: true };
     case 'cancel-run':
       if (!activeController || (message.runId && message.runId !== activeRunId)) {
@@ -205,6 +250,7 @@ async function handleMessage(message: ClientMessage): Promise<MessageResponse> {
     case 'clear-session':
       if (activeRunId) discardedRuns.add(activeRunId);
       if (activeController) activeController.abort();
+      activeRunSnapshot = undefined;
       await clearSession();
       await broadcastState();
       broadcast({ type: 'toast', level: 'info', message: 'Session data cleared.' });
@@ -223,7 +269,7 @@ chrome.runtime.onConnect.addListener((port) => {
   ports.add(port);
   port.onDisconnect.addListener(() => ports.delete(port));
   void recoverStaleRun(Boolean(activeController))
-    .then(() => getPublicState())
+    .then(() => currentPublicState())
     .then((state) => post(port, { type: 'state', state }));
 });
 

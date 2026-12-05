@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { TIER_DEFINITIONS } from './constants';
 import {
   buildPipelinePlan,
+  canAppendRepair,
   chunkReferenceFile,
   detectLanguage,
   detectSceneHeuristic,
@@ -9,6 +10,8 @@ import {
   findMissingElements,
   memoryWindows,
   prefilterReferenceChunks,
+  shouldRunContextSelection,
+  shouldRunTaskAnalysis,
   splitLeadingCommand,
   trimVersions,
   validateFinalOutput
@@ -67,7 +70,6 @@ describe('prompt pipeline helpers', () => {
   });
 
   it('maps each tier to its intended full-pipeline stages', () => {
-    expect(buildPipelinePlan('basic', false, false).stages.map((stage) => stage.id)).toEqual(['final']);
     expect(buildPipelinePlan('standard', true, true).stages.map((stage) => stage.id)).toEqual([
       'context-selection',
       'final'
@@ -79,23 +81,55 @@ describe('prompt pipeline helpers', () => {
       'task-analysis',
       'final'
     ]);
-    expect(buildPipelinePlan('publish', true, true).stages.map((stage) => stage.id)).toContain('topic-plan');
+    expect(buildPipelinePlan('publish', false, false).stages.map((stage) => stage.id)).toEqual([
+      'scene-intent',
+      'final'
+    ]);
+    expect(buildPipelinePlan('publish', true, true).stages.map((stage) => stage.id)).toEqual([
+      'scene-intent',
+      'context-selection',
+      'final'
+    ]);
   });
 
-  it('classifies the scene locally only when the signal is strong', () => {
+  it('classifies all scenes locally when the signal is strong', () => {
     expect(detectSceneHeuristic('用 React 写一个接口，部署后调试接口')).toEqual({
       scene: 'software',
+      confidence: 'high'
+    });
+    expect(detectSceneHeuristic('用 Remotion 写一个 1080p 60fps 代码视频，含分镜时间轴、动效转场和字幕')).toEqual({
+      scene: 'video',
+      confidence: 'high'
+    });
+    expect(detectSceneHeuristic('写一份产品需求文档 PRD，梳理用户画像和功能清单')).toEqual({
+      scene: 'product',
+      confidence: 'high'
+    });
+    expect(detectSceneHeuristic('帮我润色这篇公众号文章，优化标题和大纲')).toEqual({
+      scene: 'writing',
+      confidence: 'high'
+    });
+    expect(detectSceneHeuristic('做一份竞品市场调研报告，列出核心指标对比和趋势洞察')).toEqual({
+      scene: 'analysis',
+      confidence: 'high'
+    });
+    expect(detectSceneHeuristic('策划一场双十一增长活动策划，提升转化与拉新留存')).toEqual({
+      scene: 'marketing',
+      confidence: 'high'
+    });
+    expect(detectSceneHeuristic('给零基础学员设计一门 Python 入门课程教案与练习题')).toEqual({
+      scene: 'learning',
       confidence: 'high'
     });
     expect(detectSceneHeuristic('设计一个游戏关卡，包含玩家角色、技能和装备')).toEqual({
       scene: 'game',
       confidence: 'high'
     });
-    expect(detectSceneHeuristic('写一个游戏官网的前端页面')).toEqual({
+    expect(detectSceneHeuristic('帮我把这段话写得更清楚')).toEqual({
       scene: 'generic',
       confidence: 'low'
     });
-    expect(detectSceneHeuristic('帮我把这段话写得更清楚')).toEqual({
+    expect(detectSceneHeuristic('讨论一下这个应用和另一个应用的区别')).toEqual({
       scene: 'generic',
       confidence: 'low'
     });
@@ -105,10 +139,52 @@ describe('prompt pipeline helpers', () => {
     });
   });
 
+  it('gates context-selection and task-analysis based on complexity and context size', () => {
+    const smallMemory = [
+      { id: 'm1', tier: 'standard' as const, input: 'a', output: 'b', createdAt: 1 }
+    ];
+    const smallChunks = chunkReferenceFile(reference('small.md', '# Notes\n\nShort note.'));
+    expect(shouldRunContextSelection(smallMemory, smallChunks, 16_000)).toBe(false);
+
+    const manyMemory = Array.from({ length: 3 }, (_, index) => ({
+      id: `m${index}`,
+      tier: 'standard' as const,
+      input: `in-${index}`,
+      output: `out-${index}`,
+      createdAt: index
+    }));
+    expect(shouldRunContextSelection(manyMemory, smallChunks, 16_000)).toBe(true);
+
+    expect(shouldRunTaskAnalysis('帮我写一个登录接口提示词', false)).toBe(false);
+    expect(shouldRunTaskAnalysis('帮我写一个登录接口提示词', true)).toBe(true);
+    expect(shouldRunTaskAnalysis('第一行需求\n第二行约束\n第三行输出要求', false)).toBe(true);
+  });
+
+  it('identifies when Publish format failure qualifies for tail-continuation repair', () => {
+    const firstSeven = Array.from(
+      { length: 7 },
+      (_, index) => `## ${index + 1}. 章节 ${index + 1}\n- 要求`
+    ).join('\n\n');
+    const tailMissing = validateFinalOutput('publish', firstSeven);
+    expect(tailMissing.missingChapters).toEqual([8, 9]);
+    expect(tailMissing.missingSelfReview).toBe(true);
+    expect(canAppendRepair(tailMissing)).toBe(true);
+
+    const middleMissing = validateFinalOutput(
+      'publish',
+      [1, 2, 4, 5, 6, 7, 8, 9].map((num) => `## ${num}. 章节 ${num}`).join('\n') + '\n## 方案自评\n通过'
+    );
+    expect(middleMissing.missingChapters).toEqual([3]);
+    expect(canAppendRepair(middleMissing)).toBe(false);
+
+    const tooShort = validateFinalOutput('publish', '## 1. 目标\n## 2. 范围');
+    expect(canAppendRepair(tooShort)).toBe(false);
+  });
+
   it('selects recent memory in the tier-specific windows', () => {
     const memory = Array.from({ length: 10 }, (_, index) => ({
       id: String(index + 1),
-      tier: 'basic' as const,
+      tier: 'standard' as const,
       input: `input-${index + 1}`,
       output: `output-${index + 1}`,
       createdAt: index + 1
@@ -120,12 +196,31 @@ describe('prompt pipeline helpers', () => {
     ]);
   });
 
-  it('requires nine chapters and a self-review for Publish', () => {
-    const valid = Array.from({ length: 9 }, (_, index) => `${'一二三四五六七八九'[index]}、Chapter ${index + 1}`).join('\n') +
+  it('accepts Markdown, Chinese, and Chapter headings for Publish and reports exact missing chapters', () => {
+    const plainZh =
+      Array.from({ length: 9 }, (_, index) => `${'一二三四五六七八九'[index]}、Chapter ${index + 1}`).join('\n') +
       '\n\n【方案自评】\n一、一致性核对：通过。';
-    expect(validateFinalOutput('publish', valid).valid).toBe(true);
+    expect(validateFinalOutput('publish', plainZh).valid).toBe(true);
+
+    const markdownNumbered =
+      Array.from({ length: 9 }, (_, index) => `## ${index + 1}. 章节标题 ${index + 1}\n- 要点`).join('\n\n') +
+      '\n\n## 方案自评\n- 一致性：通过。';
+    expect(validateFinalOutput('publish', markdownNumbered).valid).toBe(true);
+
+    const markdownZhChapter =
+      Array.from({ length: 9 }, (_, index) => `### 第${index + 1}章 内容 ${index + 1}`).join('\n') +
+      '\n\n## Solution Self-Review\nAll checks passed.';
+    expect(validateFinalOutput('publish', markdownZhChapter).valid).toBe(true);
+
+    const truncated =
+      Array.from({ length: 7 }, (_, index) => `## ${index + 1}. 章节 ${index + 1}\n1. 子项\n2. 子项\n3. 子项\n4. 子项\n5. 子项\n6. 子项\n7. 子项\n8. 子项\n9. 子项`).join('\n') +
+      '\n\n## 方案自评\n通过';
+    const truncatedResult = validateFinalOutput('publish', truncated);
+    expect(truncatedResult.valid).toBe(false);
+    expect(truncatedResult.formatIssues[0]).toContain('8, 9');
+
     expect(validateFinalOutput('publish', '1. Goal\n2. Scope').valid).toBe(false);
-    expect(validateFinalOutput('basic', 'A clear prompt').valid).toBe(true);
+    expect(validateFinalOutput('standard', 'A clear prompt').valid).toBe(true);
   });
 
   it('extracts only high-confidence required elements from the input', () => {
@@ -144,8 +239,8 @@ describe('prompt pipeline helpers', () => {
     const input = '调用 myApi 生成 3 个结果';
     expect(findMissingElements(input, '请调用 myApi 生成 3 个结果')).toEqual([]);
     expect(findMissingElements(input, '请调用 myApi 生成结果')).toEqual(['3个']);
-    expect(validateFinalOutput('basic', '请调用 myApi 生成结果', input).valid).toBe(false);
-    expect(validateFinalOutput('basic', '请调用 myApi 生成 3 个结果', input).valid).toBe(true);
+    expect(validateFinalOutput('standard', '请调用 myApi 生成结果', input).valid).toBe(false);
+    expect(validateFinalOutput('standard', '请调用 myApi 生成 3 个结果', input).valid).toBe(true);
   });
 
   it('limits history without changing tier definitions', () => {
@@ -154,14 +249,14 @@ describe('prompt pipeline helpers', () => {
       baseline: 'baseline',
       input: `input-${index}`,
       result: `result-${index}`,
-      tier: 'basic',
+      tier: 'standard',
       createdAt: index
     }));
     const trimmed = trimVersions(versions, 10);
     expect(trimmed).toHaveLength(10);
     expect(trimmed[0].id).toBe('11');
     expect(TIER_DEFINITIONS.publish.defaultOutputTokens).toBeGreaterThan(
-      TIER_DEFINITIONS.basic.defaultOutputTokens
+      TIER_DEFINITIONS.standard.defaultOutputTokens
     );
   });
 });

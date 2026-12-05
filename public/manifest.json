@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Prompt Forge",
-  "version": "1.0.1",
-  "description": "Optimize pasted prompts through controlled Basic, Lite, Standard, Advanced, and Publish tiers.",
+  "version": "1.1.0",
+  "description": "Optimize pasted prompts through controlled Standard, Advanced, and Publish tiers.",
   "action": {
     "default_title": "Prompt Forge",
     "default_popup": "popup/index.html",

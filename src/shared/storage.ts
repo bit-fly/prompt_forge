@@ -1,10 +1,23 @@
-import { DEFAULT_SETTINGS, MAX_MEMORY_ENTRIES, MAX_REFERENCE_FILES, MAX_VERSIONS } from './constants';
+import {
+  DEFAULT_SETTINGS,
+  MAX_MEMORY_ENTRIES,
+  MAX_REFERENCE_FILES,
+  MAX_VERSIONS,
+  SCENE_IDS
+} from './constants';
+import { createDefaultSession } from './session';
 import type {
   FullSettings,
+  MemoryEntry,
   PersistedSettings,
   PublicState,
   ReferenceFile,
-  SessionState
+  RunState,
+  SceneId,
+  SceneOverride,
+  SessionState,
+  TierId,
+  VersionRecord
 } from './types';
 
 const SETTINGS_KEY = 'promptForgeSettings';
@@ -19,21 +32,6 @@ interface StageCacheEntry {
   createdAt: number;
   value: Record<string, unknown>;
 }
-
-const freshSession = (): SessionState => ({
-  baselineInput: '',
-  currentInput: '',
-  result: '',
-  resultDirty: false,
-  memoryEnabled: true,
-  memoryResetPending: false,
-  memory: [],
-  references: [],
-  versions: [],
-  sessionExtraInstruction: '',
-  sceneOverride: 'auto',
-  outputLanguageOverride: 'auto'
-});
 
 function isStorageAvailable(): boolean {
   return typeof chrome !== 'undefined' && Boolean(chrome.storage?.local && chrome.storage?.session);
@@ -61,8 +59,34 @@ function sanitizeReferenceFiles(value: unknown): ReferenceFile[] {
     }));
 }
 
+function normalizeTier(value: unknown): TierId {
+  if (value === 'advanced' || value === 'publish') return value;
+  return 'standard';
+}
+
+function normalizeSceneId(value: unknown): SceneId | undefined {
+  return typeof value === 'string' && (SCENE_IDS as readonly string[]).includes(value)
+    ? (value as SceneId)
+    : undefined;
+}
+
+function normalizeSceneOverride(value: unknown): SceneOverride {
+  return normalizeSceneId(value) ?? 'auto';
+}
+
+function sanitizeRunState(value: unknown): RunState | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const run = value as Partial<RunState>;
+  if (typeof run.id !== 'string' || !Array.isArray(run.stages)) return undefined;
+  return {
+    ...(run as RunState),
+    tier: normalizeTier(run.tier),
+    detectedScene: normalizeSceneId(run.detectedScene)
+  };
+}
+
 function sanitizeSession(value: unknown): SessionState {
-  const base = freshSession();
+  const base = createDefaultSession();
   if (!value || typeof value !== 'object') return base;
   const candidate = value as Partial<SessionState>;
   return {
@@ -74,33 +98,43 @@ function sanitizeSession(value: unknown): SessionState {
     memoryEnabled: candidate.memoryEnabled !== false,
     memoryResetPending: candidate.memoryResetPending === true,
     memory: Array.isArray(candidate.memory)
-      ? candidate.memory.slice(-MAX_MEMORY_ENTRIES).filter(Boolean)
+      ? candidate.memory
+          .slice(-MAX_MEMORY_ENTRIES)
+          .filter((entry): entry is MemoryEntry => Boolean(entry) && typeof entry === 'object')
+          .map((entry) => ({ ...entry, tier: normalizeTier(entry.tier) }))
       : [],
     references: sanitizeReferenceFiles(candidate.references),
     versions: Array.isArray(candidate.versions)
-      ? candidate.versions.slice(0, MAX_VERSIONS).filter(Boolean)
+      ? candidate.versions
+          .filter((item): item is VersionRecord => Boolean(item) && typeof item === 'object')
+          .map((item) => ({ ...item, tier: normalizeTier(item.tier) }))
+          .sort((left, right) => (right.createdAt ?? 0) - (left.createdAt ?? 0))
+          .slice(0, MAX_VERSIONS)
       : [],
     sessionExtraInstruction:
       typeof candidate.sessionExtraInstruction === 'string' ? candidate.sessionExtraInstruction : '',
-    sceneOverride:
-      candidate.sceneOverride === 'software' ||
-      candidate.sceneOverride === 'game' ||
-      candidate.sceneOverride === 'generic'
-        ? candidate.sceneOverride
-        : 'auto',
+    sceneOverride: normalizeSceneOverride(candidate.sceneOverride),
     outputLanguageOverride:
       candidate.outputLanguageOverride === 'zh' || candidate.outputLanguageOverride === 'en'
         ? candidate.outputLanguageOverride
         : 'auto',
-    lastRun: candidate.lastRun
+    lastRun: sanitizeRunState(candidate.lastRun)
   };
 }
 
 function mergeSettings(value: unknown): PersistedSettings {
   const candidate = value && typeof value === 'object' ? (value as Partial<PersistedSettings>) : {};
-  const maxOutputTokens = {
-    ...DEFAULT_SETTINGS.maxOutputTokens,
-    ...(candidate.maxOutputTokens ?? {})
+  const rawTokens = candidate.maxOutputTokens as Partial<Record<string, unknown>> | undefined;
+  const validToken = (tier: TierId): number => {
+    const raw = rawTokens?.[tier];
+    return typeof raw === 'number' && Number.isFinite(raw) && raw >= 256
+      ? Math.round(raw)
+      : DEFAULT_SETTINGS.maxOutputTokens[tier];
+  };
+  const maxOutputTokens: Record<TierId, number> = {
+    standard: validToken('standard'),
+    advanced: validToken('advanced'),
+    publish: validToken('publish')
   };
   return {
     ...DEFAULT_SETTINGS,
@@ -114,13 +148,7 @@ function mergeSettings(value: unknown): PersistedSettings {
         : 'auto',
     theme:
       candidate.theme === 'light' || candidate.theme === 'dark' ? candidate.theme : 'system',
-    defaultTier:
-      candidate.defaultTier === 'lite' ||
-      candidate.defaultTier === 'standard' ||
-      candidate.defaultTier === 'advanced' ||
-      candidate.defaultTier === 'publish'
-        ? candidate.defaultTier
-        : 'basic',
+    defaultTier: normalizeTier(candidate.defaultTier),
     temperature:
       candidate.temperature === null
         ? null
@@ -183,7 +211,7 @@ export async function saveApiKey(apiKey: string, remember: boolean): Promise<voi
 }
 
 export async function getSession(): Promise<SessionState> {
-  if (!isStorageAvailable()) return freshSession();
+  if (!isStorageAvailable()) return createDefaultSession();
   const stored = await chrome.storage.session.get(SESSION_KEY);
   return sanitizeSession(stored[SESSION_KEY]);
 }
@@ -262,23 +290,36 @@ export async function setAuthorizedOrigin(origin: string | undefined): Promise<v
 }
 
 export async function getPublicState(): Promise<PublicState> {
-  const settings = await getSettings();
-  const [session, apiKey, authorizedOrigin] = await Promise.all([
-    getSession(),
-    getApiKey(settings),
-    getAuthorizedOrigin()
+  if (!isStorageAvailable()) {
+    return {
+      session: createDefaultSession(),
+      settings: mergeSettings(undefined),
+      hasApiKey: false,
+      running: false
+    };
+  }
+
+  const [local, sessionStore] = await Promise.all([
+    chrome.storage.local.get([SETTINGS_KEY, API_KEY_KEY, AUTHORIZED_ORIGIN_KEY]),
+    chrome.storage.session.get([SESSION_KEY, SESSION_API_KEY_KEY])
   ]);
+  const settings = mergeSettings(local[SETTINGS_KEY]);
+  const apiKey = settings.rememberApiKey
+    ? local[API_KEY_KEY]
+    : sessionStore[SESSION_API_KEY_KEY];
+  const session = sanitizeSession(sessionStore[SESSION_KEY]);
   return {
     session,
     settings,
-    hasApiKey: Boolean(apiKey),
-    authorizedOrigin,
+    hasApiKey: typeof apiKey === 'string' && Boolean(apiKey),
+    authorizedOrigin:
+      typeof local[AUTHORIZED_ORIGIN_KEY] === 'string'
+        ? local[AUTHORIZED_ORIGIN_KEY]
+        : undefined,
     running: session.lastRun?.status === 'running'
   };
 }
 
-export function createDefaultSession(): SessionState {
-  return freshSession();
-}
-
 export type StoredSettings = FullSettings;
+
+export { createDefaultSession } from './session';

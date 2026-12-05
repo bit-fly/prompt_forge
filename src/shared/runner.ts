@@ -1,11 +1,23 @@
 import { ApiError, createChatCompletion, isTransientError, parseJsonObject, type ApiConfig } from './api';
-import { CALL_CAP, MAX_MEMORY_ENTRIES, PLANNING_CONCURRENCY, TIER_DEFINITIONS } from './constants';
+import {
+  CALL_CAP,
+  MAX_MEMORY_ENTRIES,
+  MAX_MEMORY_OUTPUT_CHARS,
+  PLANNING_CONCURRENCY,
+  PLANNING_MAX_OUTPUT_TOKENS,
+  SCENE_IDS
+} from './constants';
 import {
   buildPipelinePlan,
+  canAppendRepair,
+  chunkReferenceFile,
   createRunState,
+  detectLanguage,
   detectSceneHeuristic,
   memoryWindows,
   prefilterReferenceChunks,
+  shouldRunContextSelection,
+  shouldRunTaskAnalysis,
   splitLeadingCommand,
   trimMemory,
   trimVersions,
@@ -13,12 +25,11 @@ import {
   type PipelineStagePlan
 } from './pipeline';
 import {
+  buildAppendRepairMessages,
   buildFinalSystemPrompt,
   buildFinalUserMessage,
   buildJsonStageMessages,
   buildRepairMessages,
-  buildReviseMessages,
-  type ReviewIssue,
   type PromptContext
 } from './prompts';
 import type {
@@ -26,11 +37,11 @@ import type {
   PersistedSettings,
   ReferenceChunk,
   RunState,
+  SceneId,
   SessionState,
   TierId,
   VersionRecord
 } from './types';
-import { chunkReferenceFile, detectLanguage } from './pipeline';
 import { diffLines } from './diff';
 import { getStageCache, setStageCache } from './storage';
 
@@ -61,10 +72,6 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-function safeString(value: unknown): string {
-  return typeof value === 'string' ? value : '';
-}
-
 function fnv1aHash(value: string): string {
   let hash = 0x811c9dc5;
   for (let index = 0; index < value.length; index += 1) {
@@ -74,25 +81,40 @@ function fnv1aHash(value: string): string {
   return hash.toString(16);
 }
 
-function idsFromJson(value: Record<string, unknown>, key: string): string[] {
-  return Array.isArray(value[key])
-    ? (value[key] as unknown[]).filter((id): id is string => typeof id === 'string')
-    : [];
+function selectionFromJson(
+  value: Record<string, unknown>,
+  key: string
+): { provided: boolean; ids: string[] } {
+  if (!Array.isArray(value[key])) return { provided: false, ids: [] };
+  return {
+    provided: true,
+    ids: (value[key] as unknown[]).filter((id): id is string => typeof id === 'string')
+  };
 }
 
-function selectMemoryByIds(ids: string[], candidates: MemoryEntry[]): MemoryEntry[] {
-  const selected = candidates.filter((entry) => ids.includes(entry.id));
-  return selected.length ? selected : candidates.slice(0, 3);
+function selectMemoryByIds(
+  selection: { provided: boolean; ids: string[] },
+  candidates: MemoryEntry[]
+): MemoryEntry[] {
+  if (selection.provided) {
+    return candidates.filter((entry) => selection.ids.includes(entry.id));
+  }
+  return candidates.slice(0, 2);
 }
 
-function selectReferencesByIds(ids: string[], candidates: ReferenceChunk[]): ReferenceChunk[] {
-  const selected = candidates.filter((chunk) => ids.includes(chunk.id));
-  return selected.length ? selected : candidates.slice(0, 12);
+function selectReferencesByIds(
+  selection: { provided: boolean; ids: string[] },
+  candidates: ReferenceChunk[]
+): ReferenceChunk[] {
+  if (selection.provided) {
+    return candidates.filter((chunk) => selection.ids.includes(chunk.id));
+  }
+  return candidates.slice(0, 8);
 }
 
-function sceneFromJson(value: Record<string, unknown>): 'software' | 'game' | 'generic' {
-  return value.scene === 'software' || value.scene === 'game' || value.scene === 'generic'
-    ? value.scene
+function sceneFromJson(value: Record<string, unknown>): SceneId {
+  return typeof value.scene === 'string' && (SCENE_IDS as readonly string[]).includes(value.scene)
+    ? (value.scene as SceneId)
     : 'generic';
 }
 
@@ -108,6 +130,27 @@ function summarizeEditDirection(previous: string, current: string): string | und
   return parts.join('\n').slice(0, 1_000) || 'The user edited the previous result.';
 }
 
+function memoryEntryChars(entry: MemoryEntry): number {
+  return (
+    entry.input.length +
+    Math.min(entry.output.length, MAX_MEMORY_OUTPUT_CHARS) +
+    (entry.editDirection?.length ?? 0)
+  );
+}
+
+function withMemoryBudget(memory: MemoryEntry[], contextBudget: number): MemoryEntry[] {
+  const maxMemoryChars = Math.max(2_000, Math.round(contextBudget * 1.2));
+  let used = 0;
+  const selected: MemoryEntry[] = [];
+  for (const entry of memory) {
+    const size = memoryEntryChars(entry);
+    if (used + size > maxMemoryChars && selected.length) break;
+    selected.push(entry);
+    used += size;
+  }
+  return selected;
+}
+
 function withContextBudget(
   chunks: ReferenceChunk[],
   memory: MemoryEntry[],
@@ -115,7 +158,7 @@ function withContextBudget(
   contextBudget: number
 ): ReferenceChunk[] {
   const maxCharacters = Math.max(2_000, contextBudget * 4 - input.length * 2);
-  let used = memory.reduce((total, entry) => total + entry.input.length + entry.output.length, 0);
+  let used = memory.reduce((total, entry) => total + memoryEntryChars(entry), 0);
   const selected: ReferenceChunk[] = [];
   for (const chunk of chunks) {
     if (used + chunk.content.length > maxCharacters && selected.length) break;
@@ -125,50 +168,16 @@ function withContextBudget(
   return selected;
 }
 
-function stageCandidateText(
-  stage: PipelineStagePlan,
-  memory: MemoryEntry[],
-  references: ReferenceChunk[],
-  analysis: Record<string, unknown>
-): string {
-  if (stage.id === 'memory-relevance') {
-    return JSON.stringify(
-      memory.map((entry) => ({
-        id: entry.id,
-        input: entry.input,
-        output: entry.output,
-        editDirection: entry.editDirection
-      })),
-      null,
-      2
-    );
-  }
-  if (stage.id === 'context-selection') {
-    return JSON.stringify(
-      {
-        memory: memory.map((entry) => ({
-          id: entry.id,
-          input: entry.input,
-          output: entry.output,
-          editDirection: entry.editDirection
-        })),
-        references: references.map((chunk) => ({
-          id: chunk.id,
-          source: `${chunk.fileName}${chunk.headingPath.length ? ` > ${chunk.headingPath.join(' > ')}` : ''}`,
-          content: chunk.content
-        }))
-      },
-      null,
-      2
-    );
-  }
-  return JSON.stringify(analysis, null, 2);
-}
-
-function markStage(run: RunState, stageId: string, status: RunState['stages'][number]['status']): void {
+function markStage(
+  run: RunState,
+  stageId: string,
+  status: RunState['stages'][number]['status'],
+  options: { cached?: boolean } = {}
+): void {
   const stage = run.stages.find((item) => item.id === stageId);
   if (!stage) return;
   stage.status = status;
+  if (options.cached !== undefined) stage.cached = options.cached;
   if (status === 'running') {
     stage.startedAt = Date.now();
     run.currentStageId = stageId;
@@ -205,31 +214,48 @@ export async function executeOptimization(request: RunRequest): Promise<RunResul
   let selectedMemory: MemoryEntry[] = [];
   let selectedReferences: ReferenceChunk[] = [];
   let analysis: Record<string, unknown> = {};
-  let scene: 'software' | 'game' | 'generic' = session.sceneOverride === 'auto' ? 'generic' : session.sceneOverride;
+  let scene: SceneId = session.sceneOverride === 'auto' ? 'generic' : session.sceneOverride;
   const allMemory = hasMemory ? memoryWindows(session.memory, tier).flat() : [];
   const allReferences = hasReferences
     ? session.references.flatMap((file) => chunkReferenceFile(file))
     : [];
   const prefixSplit = splitLeadingCommand(source, settings.preserveLeadingCommand);
   const currentBody = prefixSplit.body.trim();
+  if (session.sceneOverride !== 'auto') {
+    run.detectedScene = session.sceneOverride;
+  } else if (tier === 'standard') {
+    const localScene = detectSceneHeuristic(currentBody);
+    if (localScene.confidence === 'high') {
+      scene = localScene.scene;
+      run.detectedScene = scene;
+    }
+  }
   const apiConfig: ApiConfig = {
     baseUrl: settings.baseUrl,
     apiKey: request.apiKey,
     model: settings.model
   };
 
+  let throttleTimer: ReturnType<typeof setTimeout> | undefined;
+  const clearThrottle = (): void => {
+    if (throttleTimer) {
+      clearTimeout(throttleTimer);
+      throttleTimer = undefined;
+    }
+  };
+
   const update = async () => {
+    clearThrottle();
     run.callCount = callCount;
     run.updatedAt = Date.now();
     await onUpdate(structuredClone(run));
   };
 
-  let throttleTimer: ReturnType<typeof setTimeout> | undefined;
   const scheduleUpdate = (): void => {
     if (throttleTimer) return;
     throttleTimer = setTimeout(() => {
       throttleTimer = undefined;
-      void update();
+      void onUpdate(structuredClone({ ...run, callCount, updatedAt: Date.now() }));
     }, 100);
   };
 
@@ -237,7 +263,10 @@ export async function executeOptimization(request: RunRequest): Promise<RunResul
     stage: PipelineStagePlan,
     messages: Parameters<typeof createChatCompletion>[1],
     stream: boolean,
-    onDelta?: (delta: string) => void
+    callbacks: {
+      onDelta?: (delta: string) => void;
+      onActivity?: (kind: 'reasoning' | 'content') => void;
+    } = {}
   ): Promise<string> => {
     checkAborted(signal);
     if (callCount >= plan.callCap) {
@@ -245,6 +274,11 @@ export async function executeOptimization(request: RunRequest): Promise<RunResul
         retryable: false
       });
     }
+
+    const maxOutputTokens =
+      stage.kind === 'json'
+        ? Math.min(PLANNING_MAX_OUTPUT_TOKENS, settings.maxOutputTokens[tier])
+        : settings.maxOutputTokens[tier];
 
     let attempt = 0;
     while (true) {
@@ -255,10 +289,11 @@ export async function executeOptimization(request: RunRequest): Promise<RunResul
         const result = await createChatCompletion(apiConfig, messages, {
           stream,
           temperature: settings.temperature,
-          maxOutputTokens: settings.maxOutputTokens[tier],
+          maxOutputTokens,
           timeoutMs: settings.requestTimeoutMs,
           signal,
-          onDelta
+          onDelta: callbacks.onDelta,
+          onActivity: callbacks.onActivity
         });
         return result.content;
       } catch (error) {
@@ -282,6 +317,8 @@ export async function executeOptimization(request: RunRequest): Promise<RunResul
 
   try {
     run.status = 'running';
+    run.phase = plan.stages.some((stage) => stage.id !== 'final') ? 'planning' : 'waiting';
+    run.lastActivityAt = Date.now();
     await update();
     const planningStages = plan.stages.filter((stage) => stage.id !== 'final');
     const finalStage = plan.stages.find((stage) => stage.id === 'final');
@@ -306,20 +343,18 @@ export async function executeOptimization(request: RunRequest): Promise<RunResul
     ): void => {
       if (stageId === 'scene-intent') {
         scene = session.sceneOverride === 'auto' ? sceneFromJson(json) : session.sceneOverride;
-        analysis = { ...analysis, scene, developmentIntent: json.developmentIntent === true };
         run.detectedScene = scene;
-      } else if (stageId === 'memory-relevance') {
-        selectedMemory = selectMemoryByIds(idsFromJson(json, 'includeIds'), allMemory);
-        analysis = { ...analysis, memorySelection: json };
       } else if (stageId === 'context-selection') {
-        selectedMemory = selectMemoryByIds(idsFromJson(json, 'memoryIncludeIds'), allMemory);
+        selectedMemory = withMemoryBudget(
+          selectMemoryByIds(selectionFromJson(json, 'memoryIncludeIds'), allMemory),
+          settings.contextBudget
+        );
         selectedReferences = withContextBudget(
-          selectReferencesByIds(idsFromJson(json, 'referenceIncludeIds'), referenceCandidates),
+          selectReferencesByIds(selectionFromJson(json, 'referenceIncludeIds'), referenceCandidates),
           selectedMemory,
           currentBody,
           settings.contextBudget
         );
-        analysis = { ...analysis, contextSelection: json };
       } else {
         analysis = { ...analysis, [stageId]: json };
       }
@@ -330,14 +365,22 @@ export async function executeOptimization(request: RunRequest): Promise<RunResul
       if (Date.now() > pipelineDeadline) {
         throw new ApiError('timeout', 'The optimization pipeline timed out.', { retryable: false });
       }
+      run.phase = 'planning';
+      run.lastActivityAt = Date.now();
       markStage(run, stage.id, 'running');
       await update();
 
       if (stage.id === 'scene-intent') {
+        if (session.sceneOverride !== 'auto') {
+          scene = session.sceneOverride;
+          run.detectedScene = scene;
+          markStage(run, stage.id, 'skipped');
+          await update();
+          return;
+        }
         const heuristic = detectSceneHeuristic(currentBody);
         if (heuristic.confidence === 'high') {
-          scene = session.sceneOverride === 'auto' ? heuristic.scene : session.sceneOverride;
-          analysis = { ...analysis, scene, developmentIntent: false, sceneSource: 'heuristic' };
+          scene = heuristic.scene;
           run.detectedScene = scene;
           markStage(run, stage.id, 'skipped');
           await update();
@@ -345,8 +388,29 @@ export async function executeOptimization(request: RunRequest): Promise<RunResul
         }
       }
 
+      if (stage.id === 'context-selection') {
+        const referenceCandidates = prefilterReferenceChunks(allReferences, currentBody);
+        if (!shouldRunContextSelection(allMemory, referenceCandidates, settings.contextBudget)) {
+          selectedMemory = withMemoryBudget(allMemory, settings.contextBudget);
+          selectedReferences = withContextBudget(
+            referenceCandidates,
+            selectedMemory,
+            currentBody,
+            settings.contextBudget
+          );
+          markStage(run, stage.id, 'skipped');
+          await update();
+          return;
+        }
+      }
+
+      if (stage.id === 'task-analysis' && !shouldRunTaskAnalysis(currentBody, hasMemory || hasReferences)) {
+        markStage(run, stage.id, 'skipped');
+        await update();
+        return;
+      }
+
       const context = planningContext();
-      const candidateText = stageCandidateText(stage, allMemory, context.references, analysis);
       const cacheKey = fnv1aHash(
         JSON.stringify([
           stage.id,
@@ -354,22 +418,25 @@ export async function executeOptimization(request: RunRequest): Promise<RunResul
           currentBody,
           settings.model,
           settings.baseUrl,
-          allMemory,
-          context.references,
-          candidateText
+          scene,
+          stage.id === 'context-selection' ? allMemory : [],
+          stage.id === 'context-selection' ? context.references : []
         ])
       );
       const cached = await getStageCache(cacheKey);
       let json: Record<string, unknown>;
+      let fromCache = false;
       if (cached) {
         json = cached;
+        fromCache = true;
       } else {
-        const jsonText = await callStage(stage, buildJsonStageMessages(stage.id, context, candidateText), false);
+        const jsonText = await callStage(stage, buildJsonStageMessages(stage.id, context), false);
         json = parseJsonObject(jsonText);
         await setStageCache(cacheKey, json);
       }
       applyStageResult(stage.id, json, context.references);
-      markStage(run, stage.id, 'done');
+      run.lastActivityAt = Date.now();
+      markStage(run, stage.id, 'done', { cached: fromCache });
       await update();
     };
 
@@ -402,6 +469,9 @@ export async function executeOptimization(request: RunRequest): Promise<RunResul
       if (Date.now() > pipelineDeadline) {
         throw new ApiError('timeout', 'The optimization pipeline timed out.', { retryable: false });
       }
+      run.phase = settings.stream ? 'waiting' : 'streaming';
+      run.receivedChars = 0;
+      run.lastActivityAt = Date.now();
       markStage(run, stage.id, 'running');
       await update();
       const context: PromptContext = {
@@ -429,42 +499,80 @@ export async function executeOptimization(request: RunRequest): Promise<RunResul
           { role: 'user', content: buildFinalUserMessage(context) }
         ],
         settings.stream,
-        (delta) => {
-          partial += delta;
-          run.output = partial;
-          scheduleUpdate();
+        {
+          onActivity: (kind) => {
+            run.phase = kind === 'reasoning' ? 'thinking' : 'streaming';
+            run.lastActivityAt = Date.now();
+            if (kind === 'reasoning') scheduleUpdate();
+          },
+          onDelta: (delta) => {
+            partial += delta;
+            run.phase = 'streaming';
+            run.output = prefixSplit.prefix ? `${prefixSplit.prefix} ${partial}` : partial;
+            run.receivedChars = partial.length;
+            run.lastActivityAt = Date.now();
+            scheduleUpdate();
+          }
         }
       );
       const candidate = prefixSplit.prefix ? `${prefixSplit.prefix} ${finalResult.trim()}` : finalResult.trim();
       let accepted = candidate;
       run.output = candidate;
+      run.receivedChars = candidate.length;
       const validation = validateFinalOutput(tier, candidate, currentBody);
       let missingElements = validation.missingElements;
-      if (!validation.valid) {
+      if (validation.formatIssues.length > 0) {
+        const appendMode = tier === 'publish' && canAppendRepair(validation);
         const repairStage: PipelineStagePlan = {
           id: 'format-repair',
           kind: 'final',
-          label: { zh: '修复输出', en: 'Repair output' }
+          label: appendMode
+            ? { zh: '续写补全缺失章节', en: 'Continue missing tail sections' }
+            : { zh: '修复输出格式', en: 'Repair output format' }
         };
         run.stages.push({ id: repairStage.id, label: repairStage.label.en, status: 'pending' });
+        run.phase = 'repairing';
+        run.receivedChars = appendMode ? candidate.length : 0;
+        run.lastActivityAt = Date.now();
         markStage(run, repairStage.id, 'running');
         await update();
         partial = '';
-        const repaired = await callStage(
-          repairStage,
-          buildRepairMessages(context, candidate, validation.issues),
-          settings.stream,
-          (delta) => {
+        const repairMessages = appendMode
+          ? buildAppendRepairMessages(
+              context,
+              candidate,
+              validation.missingChapters,
+              validation.missingSelfReview
+            )
+          : buildRepairMessages(context, candidate, validation.formatIssues);
+        const repaired = await callStage(repairStage, repairMessages, settings.stream, {
+          onActivity: (kind) => {
+            run.phase = kind === 'reasoning' ? 'thinking' : 'repairing';
+            run.lastActivityAt = Date.now();
+            if (kind === 'reasoning') scheduleUpdate();
+          },
+          onDelta: (delta) => {
             partial += delta;
-            run.output = partial;
+            run.phase = 'repairing';
+            run.output = appendMode
+              ? `${candidate}\n\n${partial}`
+              : prefixSplit.prefix
+                ? `${prefixSplit.prefix} ${partial}`
+                : partial;
+            run.receivedChars = run.output.length;
+            run.lastActivityAt = Date.now();
             scheduleUpdate();
           }
-        );
-        const repairedCandidate = prefixSplit.prefix
-          ? `${prefixSplit.prefix} ${repaired.trim()}`
-          : repaired.trim();
+        });
+        const repairedCandidate = appendMode
+          ? `${candidate}\n\n${repaired.trim()}`
+          : prefixSplit.prefix
+            ? `${prefixSplit.prefix} ${repaired.trim()}`
+            : repaired.trim();
         const repairedValidation = validateFinalOutput(tier, repairedCandidate, currentBody);
         if (repairedValidation.formatIssues.length) {
+          run.output = repairedCandidate || candidate;
+          markStage(run, repairStage.id, 'failed');
           throw new ApiError(
             'protocol',
             `The model output did not satisfy the ${tier} contract: ${repairedValidation.formatIssues.join(' ')}`,
@@ -474,74 +582,10 @@ export async function executeOptimization(request: RunRequest): Promise<RunResul
         missingElements = repairedValidation.missingElements;
         accepted = repairedCandidate;
         run.output = accepted;
+        run.receivedChars = accepted.length;
         markStage(run, repairStage.id, 'done');
       }
       if (missingElements.length) run.warning = missingElements.slice(0, 8).join(', ');
-      if (tier === 'publish') {
-        const reviewStage: PipelineStagePlan = {
-          id: 'self-review',
-          kind: 'json',
-          label: { zh: '评审终稿', en: 'Review final output' }
-        };
-        run.stages.push({ id: reviewStage.id, label: reviewStage.label.en, status: 'pending' });
-        markStage(run, reviewStage.id, 'running');
-        await update();
-        const reviewPayload = JSON.stringify({
-          output: accepted,
-          deterministicReport: validateFinalOutput(tier, accepted, currentBody).issues
-        });
-        const reviewText = await callStage(
-          reviewStage,
-          buildJsonStageMessages(reviewStage.id, context, reviewPayload),
-          false
-        );
-        const review = parseJsonObject(reviewText);
-        const issues: ReviewIssue[] = (Array.isArray(review.issues) ? review.issues : []).filter(
-          (issue): issue is ReviewIssue => Boolean(issue) && typeof issue === 'object'
-        );
-        markStage(run, reviewStage.id, 'done');
-        await update();
-
-        if (issues.length) {
-          const reviseStage: PipelineStagePlan = {
-            id: 'revise',
-            kind: 'final',
-            label: { zh: '修订终稿', en: 'Revise output' }
-          };
-          run.stages.push({ id: reviseStage.id, label: reviseStage.label.en, status: 'pending' });
-          markStage(run, reviseStage.id, 'running');
-          await update();
-          let revisePartial = '';
-          const revised = await callStage(
-            reviseStage,
-            buildReviseMessages(context, accepted, issues),
-            settings.stream,
-            (delta) => {
-              revisePartial += delta;
-              run.output = revisePartial;
-              scheduleUpdate();
-            }
-          );
-          const revisedCandidate = prefixSplit.prefix
-            ? `${prefixSplit.prefix} ${revised.trim()}`
-            : revised.trim();
-          const revisedValidation = validateFinalOutput(tier, revisedCandidate, currentBody);
-          if (revisedValidation.formatIssues.length) {
-            throw new ApiError(
-              'protocol',
-              `The revised output did not satisfy the ${tier} contract: ${revisedValidation.formatIssues.join(' ')}`,
-              { retryable: false }
-            );
-          }
-          if (revisedValidation.coverageIssues.length) {
-            run.warning = revisedValidation.missingElements.slice(0, 8).join(', ');
-          }
-          accepted = revisedCandidate;
-          run.output = accepted;
-          markStage(run, reviseStage.id, 'done');
-          await update();
-        }
-      }
       markStage(run, stage.id, 'done');
       await update();
     };
@@ -554,6 +598,7 @@ export async function executeOptimization(request: RunRequest): Promise<RunResul
     const output = run.output?.trim();
     if (!output) throw new ApiError('protocol', 'The pipeline completed without a result.');
     run.status = 'succeeded';
+    run.phase = undefined;
     run.currentStageId = undefined;
     run.updatedAt = Date.now();
     const now = Date.now();
@@ -588,6 +633,7 @@ export async function executeOptimization(request: RunRequest): Promise<RunResul
     await update();
     return { output, session, run };
   } catch (error) {
+    clearThrottle();
     // Stop sibling planning calls that are still in flight.
     pipelineController.abort();
     if (pipelineTimedOut) {
@@ -603,14 +649,15 @@ export async function executeOptimization(request: RunRequest): Promise<RunResul
     for (const stage of run.stages) {
       if (stage.status === 'running') stage.status = 'failed';
     }
+    run.phase = undefined;
     run.currentStageId = undefined;
     run.updatedAt = Date.now();
     session.lastRun = structuredClone(run);
     await update();
     throw error;
   } finally {
+    clearThrottle();
     clearTimeout(timeoutId);
-    if (throttleTimer) clearTimeout(throttleTimer);
     request.signal.removeEventListener('abort', forwardAbort);
   }
 }

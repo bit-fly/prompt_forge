@@ -3,21 +3,24 @@ import {
   CALL_CAP,
   DEFAULT_SETTINGS,
   MAX_REFERENCE_FILE_BYTES,
+  MAX_VERSIONS,
+  SCENE_DEFINITIONS,
+  SCENE_IDS,
   TIER_DEFINITIONS,
   UI_COPY,
   type UiLanguage
 } from '../shared/constants';
-import { hostPermissionPattern, validateBaseUrl } from '../shared/api';
-import { diffLines } from '../shared/diff';
-import { renderSafeMarkdown } from '../shared/markdown';
+import { hostPermissionPattern, validateBaseUrl } from '../shared/api-config';
 import type { ClientMessage, MessageResponse, ServerMessage } from '../shared/protocol';
-import { createDefaultSession } from '../shared/storage';
+import { createDefaultSession } from '../shared/session';
+import { getPublicState } from '../shared/storage';
 import type {
   FullSettings,
   PersistedSettings,
   PublicState,
   ReferenceFile,
   RunState,
+  SceneId,
   SessionState,
   TierId,
 } from '../shared/types';
@@ -27,6 +30,8 @@ type ViewId = 'optimize' | 'context' | 'settings';
 type ResultMode = 'preview' | 'source';
 type CopyKey = keyof typeof UI_COPY.en;
 type MultiCallConsent = { approved: boolean; remember: boolean };
+type MarkdownRenderer = (markdown: string) => string;
+type DiffModule = typeof import('../shared/diff');
 const EDITOR_MIN_LINES = 3;
 const EDITOR_MAX_LINES = 8;
 const RESULT_HEADING_HEIGHT = 60;
@@ -68,6 +73,24 @@ function formatElapsed(startedAt?: number, now = Date.now()): string {
   return `${Math.max(0, Math.round((now - startedAt) / 1_000))}s`;
 }
 
+function formatRecordDate(timestamp: number): string {
+  const date = new Date(timestamp);
+  const pad = (value: number): string => String(value).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(
+    date.getHours()
+  )}:${pad(date.getMinutes())}`;
+}
+
+function extensionVersion(): string {
+  try {
+    const manifestVersion = chrome.runtime?.getManifest?.().version;
+    if (manifestVersion) return `v${manifestVersion}`;
+  } catch {
+    // Fallback when running outside the extension runtime.
+  }
+  return 'v1.1.0';
+}
+
 function escapeStatic(value: string): string {
   return value.replace(/[&<>"']/g, (character) => {
     const entities: Record<string, string> = {
@@ -84,17 +107,33 @@ function escapeStatic(value: string): string {
 export function createApp(root: HTMLElement, surface: Surface): void {
   let state = initialState();
   let activeView: ViewId = 'optimize';
-  let selectedTier: TierId = 'basic';
+  let selectedTier: TierId = 'standard';
   let resultMode: ResultMode = 'preview';
   let showDiff = false;
   let settingsDirty = false;
   let optimisticRunning = false;
+  let optimisticStartedAt: number | undefined;
+  let startingOptimisticRun = false;
+  let portHydrated = false;
+  let lastRunUpdateAt = 0;
+  let syncInFlight = false;
   let sessionSaveTimer: ReturnType<typeof setTimeout> | undefined;
   let toastTimer: ReturnType<typeof setTimeout> | undefined;
+  let progressTimer: ReturnType<typeof setInterval> | undefined;
+  let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  let streamRenderFrame: number | undefined;
+  let previewRenderFrame: number | undefined;
+  let previewRequest = 0;
+  let renderedPreviewSource: string | undefined;
+  let markdownRendererPromise: Promise<MarkdownRenderer> | undefined;
+  let markdownRendererSync: MarkdownRenderer | undefined;
+  let diffModulePromise: Promise<DiffModule> | undefined;
+  let diffRequest = 0;
+  let activeVersionId: string | undefined;
   let sessionWriteChain: Promise<void> = Promise.resolve();
   const maxOutputDrafts: Partial<Record<TierId, number>> = {};
 
-  const port = chrome.runtime.connect({ name: `prompt-forge-${surface}` });
+  let port: chrome.runtime.Port | undefined;
 
   function uiLanguage(): UiLanguage {
     if (state.settings.uiLanguage === 'zh') return 'zh';
@@ -137,7 +176,10 @@ export function createApp(root: HTMLElement, surface: Surface): void {
             </div>
             <div>
               <div class="eyebrow" data-copy="productKicker"></div>
-              <h1 class="brand-title">Prompt Forge</h1>
+              <h1 class="brand-title">
+                <span>Prompt Forge</span>
+                <span id="appVersion" class="version-badge">${escapeStatic(extensionVersion())}</span>
+              </h1>
               <p class="brand-description" data-copy="productDescription"></p>
             </div>
           </div>
@@ -169,7 +211,7 @@ export function createApp(root: HTMLElement, surface: Surface): void {
                   <p class="section-note prompt-hint" data-copy="noPrompt"></p>
                 </div>
                 <div class="status-row surface-status">
-                  <span class="status-label" data-copy="statusReady"></span>
+                  <span id="surfaceStatus" class="status-label"></span>
                   <span id="callCap" class="meta-label"></span>
                 </div>
               </div>
@@ -178,6 +220,13 @@ export function createApp(root: HTMLElement, surface: Surface): void {
                   <div class="field tier-select-field">
                     <label class="field-label" for="tierSelect" data-copy="tierSelector"></label>
                     <select id="tierSelect"></select>
+                  </div>
+                  <div class="field scene-select-field">
+                    <label class="field-label" for="sceneOverride" data-copy="scene"></label>
+                    <select id="sceneOverride">
+                      <option value="auto" data-copy="autoScene"></option>
+                      ${SCENE_IDS.map((sceneId) => `<option value="${sceneId}" data-copy="${sceneId}"></option>`).join('')}
+                    </select>
                   </div>
                   <button id="optimizeAction" class="primary-button" type="button" data-copy="optimizeAction"></button>
                   <button id="cancelRun" class="danger-button" type="button" data-copy="cancel" hidden></button>
@@ -192,6 +241,10 @@ export function createApp(root: HTMLElement, surface: Surface): void {
                     aria-label="Prompt input"
                     placeholder="Paste a rough prompt, brief, or request..."
                   ></textarea>
+                  <div class="input-toolbar">
+                    <span id="inputMeta" class="meta-label"></span>
+                    <button id="clearInput" class="ghost-button input-clear-button" type="button" data-copy="clearInput"></button>
+                  </div>
                 </div>
                 <div class="editor-panel result-panel">
                   <div id="resultShell" class="result-shell">
@@ -211,10 +264,17 @@ export function createApp(root: HTMLElement, surface: Surface): void {
                 </div>
               </div>
               <div id="progressShell" class="progress-shell" hidden>
-                <div class="status-row">
-                  <span class="stage-label" id="progressTitle"></span>
+                <div class="progress-head">
+                  <div class="progress-title-row">
+                    <span id="progressPulse" class="progress-pulse" aria-hidden="true"></span>
+                    <span class="stage-label" id="progressTitle"></span>
+                  </div>
                   <span class="meta-label" id="progressElapsed"></span>
                 </div>
+                <div class="progress-track" aria-hidden="true">
+                  <div id="progressBar" class="progress-bar"></div>
+                </div>
+                <div id="progressMeta" class="progress-meta"></div>
                 <div id="stageList" class="stage-list"></div>
               </div>
               <div class="action-strip result-actions">
@@ -237,6 +297,7 @@ export function createApp(root: HTMLElement, surface: Surface): void {
                   <div class="section-kicker">03 / trail</div>
                   <h2 class="section-title" data-copy="versionHistory"></h2>
                 </div>
+                <span id="currentVersionBadge" class="meta-label history-current-summary" hidden></span>
               </div>
               <div id="historyList" class="history-list"></div>
             </section>
@@ -259,16 +320,7 @@ export function createApp(root: HTMLElement, surface: Surface): void {
                 </span>
               </label>
               <div class="context-grid" style="margin-top: 12px;">
-                <div class="field">
-                  <label class="field-label" for="sceneOverride" data-copy="scene"></label>
-                  <select id="sceneOverride">
-                    <option value="auto" data-copy="autoScene"></option>
-                    <option value="software" data-copy="software"></option>
-                    <option value="game" data-copy="game"></option>
-                    <option value="generic" data-copy="generic"></option>
-                  </select>
-                </div>
-                <div class="field">
+                <div class="field full">
                   <label class="field-label" for="outputLanguageOverride" data-copy="outputLanguage"></label>
                   <select id="outputLanguageOverride">
                     <option value="auto" data-copy="automatic"></option>
@@ -491,6 +543,15 @@ export function createApp(root: HTMLElement, surface: Surface): void {
     const resultShell = byId('resultShell');
     const activeResult = resultMode === 'source' ? resultSource : resultPreview;
 
+    if (!original.value && !activeResultText()) {
+      grid.style.setProperty('--original-editor-height', '132px');
+      grid.style.setProperty('--result-editor-height', '132px');
+      original.style.overflowY = 'hidden';
+      resultSource.style.overflowY = 'hidden';
+      resultPreview.style.overflowY = 'hidden';
+      return;
+    }
+
     original.style.height = 'auto';
     original.style.minHeight = '0';
     original.style.flexBasis = 'auto';
@@ -600,30 +661,156 @@ export function createApp(root: HTMLElement, surface: Surface): void {
     if (document.activeElement !== original && original.value !== state.session.baselineInput) {
       original.value = state.session.baselineInput;
     }
+    const text = original.value;
+    byId('inputMeta').textContent = text
+      ? `${text.length.toLocaleString()} ${copy('receivedCharsSuffix')}`
+      : '';
+    const running =
+      optimisticRunning || state.running || state.session.lastRun?.status === 'running';
+    const clearButton = byId<HTMLButtonElement>('clearInput');
+    clearButton.disabled = running || (!text && !state.session.result);
+    clearButton.title = copy('clearInputHint');
   }
 
   function stageLabel(stage: { id: string; label: string }): string {
     const zh = uiLanguage() === 'zh';
     if (stage.id === 'final') return zh ? '生成最终结果' : 'Generate final result';
-    if (stage.id === 'format-repair') return zh ? '修复输出' : 'Repair output';
-    if (stage.id === 'self-review') return zh ? '评审终稿' : 'Review final output';
-    if (stage.id === 'revise') return zh ? '修订终稿' : 'Revise output';
-    if (stage.id === 'scene-intent') return zh ? '分析任务与场景' : 'Analyze task and scene';
+    if (stage.id === 'format-repair') {
+      if (stage.label === 'Continue missing tail sections') {
+        return zh ? '续写补全缺失章节' : 'Continue missing tail sections';
+      }
+      return zh ? '修复输出格式' : 'Repair output format';
+    }
+    if (stage.id === 'scene-intent') return zh ? '识别任务与场景' : 'Identify task scene';
     if (stage.id === 'context-selection') return zh ? '筛选记忆与参考资料' : 'Select memory and references';
-    if (stage.id === 'topic-plan') return zh ? '规划规格主题' : 'Plan specification topics';
     if (stage.id === 'task-analysis') return zh ? '整理任务约束' : 'Structure task constraints';
-    if (stage.id === 'memory-relevance') return zh ? '判定最近一轮记忆' : 'Check the latest memory round';
     return stage.label;
+  }
+
+  function phaseLabel(phase: RunState['phase']): string {
+    switch (phase) {
+      case 'planning':
+        return copy('phasePlanning');
+      case 'waiting':
+        return copy('phaseWaiting');
+      case 'thinking':
+        return copy('phaseThinking');
+      case 'streaming':
+        return copy('phaseStreaming');
+      case 'repairing':
+        return copy('phaseRepairing');
+      default:
+        return copy('statusRunning');
+    }
+  }
+
+  function sceneLabel(scene: SceneId): string {
+    return SCENE_DEFINITIONS[scene].label[uiLanguage()];
+  }
+
+  function computeProgressPercent(run: RunState): number {
+    if (run.status === 'succeeded') return 100;
+    const total = Math.max(1, run.stages.length);
+    let units = 0;
+    for (const stage of run.stages) {
+      if (stage.status === 'done' || stage.status === 'skipped') {
+        units += 1;
+      } else if (stage.status === 'running') {
+        if (run.phase === 'streaming' || run.phase === 'repairing') {
+          const chars = run.receivedChars ?? run.output?.length ?? 0;
+          units += Math.min(0.92, 0.4 + Math.min(chars, 4_000) / 7_500);
+        } else if (run.phase === 'thinking') {
+          units += 0.35;
+        } else {
+          units += 0.2;
+        }
+      }
+    }
+    return Math.max(8, Math.min(96, Math.round((units / total) * 100)));
+  }
+
+  function syncProgressTimer(running: boolean): void {
+    if (running) {
+      if (!progressTimer) {
+        progressTimer = setInterval(() => {
+          renderRun();
+          const stale =
+            !state.session.lastRun ||
+            Date.now() - lastRunUpdateAt >= 2_500 ||
+            !port;
+          if (stale && !syncInFlight && !startingOptimisticRun) {
+            ensurePortConnected();
+            syncInFlight = true;
+            void send({ type: 'get-state' })
+              .then((response) => {
+                if (!response.ok || !response.state || startingOptimisticRun) return;
+                const incomingRun = response.state.session.lastRun;
+                if (incomingRun) {
+                  state = response.state;
+                  optimisticRunning = state.running;
+                  if (!state.running) optimisticStartedAt = undefined;
+                  lastRunUpdateAt = Date.now();
+                  render();
+                } else if (!response.state.running && optimisticStartedAt && Date.now() - optimisticStartedAt >= 4_000) {
+                  state = response.state;
+                  optimisticRunning = false;
+                  optimisticStartedAt = undefined;
+                  render();
+                }
+              })
+              .catch(() => undefined)
+              .finally(() => {
+                syncInFlight = false;
+              });
+          }
+        }, 1_000);
+      }
+    } else if (progressTimer) {
+      clearInterval(progressTimer);
+      progressTimer = undefined;
+    }
+  }
+
+  function activeResultText(): string {
+    const run = state.session.lastRun;
+    const running = optimisticRunning || state.running || run?.status === 'running';
+    if (running && run?.output) return run.output;
+    return state.session.result;
+  }
+
+  function scheduleStreamRender(): void {
+    if (streamRenderFrame !== undefined) return;
+    streamRenderFrame = window.requestAnimationFrame(() => {
+      streamRenderFrame = undefined;
+      renderRun();
+      renderResult();
+    });
   }
 
   function renderRun(): void {
     const run = state.session.lastRun;
     const running = optimisticRunning || state.running || run?.status === 'running';
+    syncProgressTimer(running);
     const progress = byId('progressShell');
-    setHidden(progress, !run || (!running && run.status !== 'failed' && run.status !== 'cancelled'));
+    setHidden(progress, !running && (!run || (run.status !== 'failed' && run.status !== 'cancelled')));
+    progress.dataset.status = running ? 'running' : run?.status ?? 'idle';
     setHidden(byId('cancelRun'), !running);
     byId<HTMLButtonElement>('optimizeAction').disabled =
       running || !state.session.baselineInput.trim() || !state.hasApiKey || !state.settings.baseUrl || !state.settings.model;
+    byId<HTMLButtonElement>('clearInput').disabled =
+      running || (!state.session.baselineInput && !state.session.result);
+
+    const surfaceStatus = byId('surfaceStatus');
+    surfaceStatus.textContent = running
+      ? copy('statusRunning')
+      : run?.status === 'failed'
+        ? copy('statusFailed')
+        : run?.status === 'cancelled'
+          ? copy('statusCancelled')
+          : run?.status === 'succeeded'
+            ? copy('statusDone')
+            : copy('statusReady');
+
     const statusMessage = byId('statusMessage');
     statusMessage.dataset.level = run?.status === 'failed' ? 'error' : run?.status === 'succeeded' ? 'success' : '';
     if (!state.hasApiKey || !state.settings.baseUrl || !state.settings.model) {
@@ -639,50 +826,175 @@ export function createApp(root: HTMLElement, surface: Surface): void {
         ? `${copy('statusDone')} · ${copy('coverageWarning')} ${run.warning}`
         : copy('statusDone');
     } else if (running) {
-      statusMessage.textContent = copy('statusRunning');
+      statusMessage.textContent = run ? phaseLabel(run.phase) : copy('phaseWaiting');
     } else {
       statusMessage.textContent = copy('statusReady');
     }
 
-    if (!run) return;
-    const activeStage = run.stages.find((stage) => stage.status === 'running');
-    byId('progressTitle').textContent =
-      run.status === 'running'
-        ? activeStage
-          ? `${stageLabel(activeStage)} · ${formatElapsed(activeStage.startedAt)}`
-          : copy('statusRunning')
-        : run.status === 'succeeded'
-          ? copy('statusDone')
-          : run.status;
-    byId('progressElapsed').textContent = formatElapsed(run.startedAt);
+    const pulse = byId('progressPulse');
+    pulse.dataset.active = String(running);
+
+    if (!run) {
+      if (running) {
+        byId('progressTitle').textContent = copy('phaseWaiting');
+        byId('progressElapsed').textContent = formatElapsed(optimisticStartedAt ?? Date.now());
+        byId('progressMeta').textContent = '';
+        const bar = byId('progressBar');
+        bar.style.transform = 'scaleX(0.12)';
+        bar.dataset.active = 'true';
+        byId('stageList').replaceChildren();
+      }
+      return;
+    }
+
+    const now = Date.now();
+    const activeIndex = run.stages.findIndex((stage) => stage.status === 'running');
+    const activeStage = activeIndex >= 0 ? run.stages[activeIndex] : undefined;
+    const totalSteps = Math.max(1, run.stages.length);
+    const stepPrefix =
+      activeIndex >= 0
+        ? uiLanguage() === 'zh'
+          ? `步骤 ${activeIndex + 1}/${totalSteps}`
+          : `Step ${activeIndex + 1}/${totalSteps}`
+        : '';
+
+    const chars = run.receivedChars ?? run.output?.length ?? 0;
+    const charFragment =
+      running && chars > 0 ? ` · ${chars.toLocaleString()} ${copy('receivedCharsSuffix')}` : '';
+
+    byId('progressTitle').textContent = running
+      ? activeStage
+        ? `${stepPrefix} · ${stageLabel(activeStage)} · ${phaseLabel(run.phase)}${charFragment}`
+        : `${phaseLabel(run.phase)}${charFragment}`
+      : run.status === 'succeeded'
+        ? copy('statusDone')
+        : run.status === 'cancelled'
+          ? copy('statusCancelled')
+          : copy('statusFailed');
+
+    const totalElapsed = formatElapsed(run.startedAt, now);
+    const stageElapsed =
+      running && activeStage?.startedAt ? formatElapsed(activeStage.startedAt, now) : '';
+    byId('progressElapsed').textContent =
+      stageElapsed && stageElapsed !== totalElapsed
+        ? `${stageElapsed} / ${totalElapsed}`
+        : totalElapsed;
+
+    const bar = byId('progressBar');
+    bar.style.transform = `scaleX(${computeProgressPercent(run) / 100})`;
+    bar.dataset.active = String(running);
+
+    const metaParts: string[] = [];
+    if (run.detectedScene) {
+      metaParts.push(`${copy('detectedScenePrefix')}: ${sceneLabel(run.detectedScene)}`);
+    }
+    if (run.callCount > 0) {
+      metaParts.push(
+        uiLanguage() === 'zh'
+          ? `模型调用 ${run.callCount}/${run.callCap}`
+          : `Calls ${run.callCount}/${run.callCap}`
+      );
+    }
+    byId('progressMeta').textContent = metaParts.join(' · ');
+
     const stageList = byId('stageList');
     stageList.replaceChildren();
     run.stages.forEach((stage) => {
       const chip = document.createElement('span');
       chip.className = 'stage-chip';
       chip.dataset.status = stage.status;
-      chip.title = stage.elapsedMs
-        ? `${stageLabel(stage)} · ${Math.max(0, Math.round(stage.elapsedMs / 1000))}s`
-        : stageLabel(stage);
+      const elapsedSec =
+        stage.status === 'running' && stage.startedAt
+          ? formatElapsed(stage.startedAt, now)
+          : stage.elapsedMs !== undefined
+            ? `${Math.max(0, Math.round(stage.elapsedMs / 1_000))}s`
+            : '';
+      const badge =
+        stage.status === 'skipped'
+          ? copy('stageSkipped')
+          : stage.cached
+            ? copy('stageCached')
+            : elapsedSec;
+      chip.title = badge ? `${stageLabel(stage)} · ${badge}` : stageLabel(stage);
       const dot = document.createElement('span');
       dot.className = 'stage-dot';
       const label = document.createElement('span');
       label.className = 'stage-label';
-      label.textContent = stageLabel(stage);
+      label.textContent = badge ? `${stageLabel(stage)} (${badge})` : stageLabel(stage);
       chip.append(dot, label);
       stageList.append(chip);
     });
   }
 
+  function schedulePreviewRender(
+    result: string,
+    previousScrollTop: number,
+    stickToBottom: boolean
+  ): void {
+    const preview = byId('resultPreview');
+    const request = ++previewRequest;
+    if (previewRenderFrame !== undefined) {
+      window.cancelAnimationFrame(previewRenderFrame);
+      previewRenderFrame = undefined;
+    }
+
+    if (!result) {
+      renderedPreviewSource = '';
+      preview.replaceChildren();
+      return;
+    }
+
+    if (markdownRendererSync) {
+      if (renderedPreviewSource !== result) {
+        renderedPreviewSource = result;
+        const rendered = markdownRendererSync(result);
+        if (preview.innerHTML !== rendered) preview.innerHTML = rendered;
+      }
+      return;
+    }
+
+    if (renderedPreviewSource !== result) {
+      preview.textContent = result;
+    }
+
+    previewRenderFrame = window.requestAnimationFrame(() => {
+      previewRenderFrame = undefined;
+      void (markdownRendererPromise ??= import('../shared/markdown').then(
+        ({ renderSafeMarkdown }) => {
+          markdownRendererSync = renderSafeMarkdown;
+          return renderSafeMarkdown;
+        }
+      ))
+        .then((renderSafeMarkdown) => {
+          if (request !== previewRequest || activeResultText() !== result) return;
+          renderedPreviewSource = result;
+          const rendered = renderSafeMarkdown(result);
+          if (preview.innerHTML !== rendered) preview.innerHTML = rendered;
+          resizeEditors();
+          const maxScrollTop = Math.max(0, preview.scrollHeight - preview.clientHeight);
+          preview.scrollTop = stickToBottom
+            ? maxScrollTop
+            : Math.min(previousScrollTop, maxScrollTop);
+        })
+        .catch(() => {
+          markdownRendererPromise = undefined;
+        });
+    });
+  }
+
   function renderResult(): void {
-    const result = state.session.result;
+    const result = activeResultText();
+    const run = state.session.lastRun;
+    const streaming = Boolean((optimisticRunning || state.running || run?.status === 'running') && run?.output);
     const source = byId<HTMLTextAreaElement>('resultSource');
     const preview = byId('resultPreview');
     const sourceScrollTop = source.scrollTop;
     const previewScrollTop = preview.scrollTop;
+    const sourceWasNearBottom =
+      source.scrollHeight - source.clientHeight - sourceScrollTop < 24;
     const previewWasNearBottom =
       preview.scrollHeight - preview.clientHeight - previewScrollTop < 24;
-    if (document.activeElement !== source && source.value !== result) {
+    if ((streaming || document.activeElement !== source) && source.value !== result) {
       source.value = result;
       source.scrollTop = sourceScrollTop;
     }
@@ -690,22 +1002,29 @@ export function createApp(root: HTMLElement, surface: Surface): void {
     setHidden(preview, resultMode !== 'preview');
     byId('previewMode').setAttribute('aria-pressed', String(resultMode === 'preview'));
     byId('sourceMode').setAttribute('aria-pressed', String(resultMode === 'source'));
-    const renderedPreview = result ? renderSafeMarkdown(result) : '';
-    if (preview.innerHTML !== renderedPreview) preview.innerHTML = renderedPreview;
+    if (resultMode === 'preview') {
+      schedulePreviewRender(result, previewScrollTop, previewWasNearBottom || streaming);
+    }
     byId('resultMeta').textContent = result
-      ? `${result.length.toLocaleString()} chars${state.session.resultDirty ? ' · edited' : ''}`
+      ? streaming
+        ? `${result.length.toLocaleString()} ${copy('receivedCharsSuffix')} · ${copy('phaseStreaming')}`
+        : `${result.length.toLocaleString()} ${copy('receivedCharsSuffix')} · ${
+            state.session.resultDirty ? copy('inputFromEditedResult') : copy('inputFromBaseline')
+          }`
       : '';
-    byId<HTMLButtonElement>('copyResult').disabled = !result;
-    byId<HTMLButtonElement>('clearResult').disabled = !result;
+    byId<HTMLButtonElement>('copyResult').disabled = !result || streaming;
+    byId<HTMLButtonElement>('clearResult').disabled = !result || streaming;
     resizeEditors();
     if (resultMode === 'preview') {
       const maxScrollTop = Math.max(0, preview.scrollHeight - preview.clientHeight);
-      preview.scrollTop = previewWasNearBottom
+      preview.scrollTop = previewWasNearBottom || streaming
         ? maxScrollTop
         : Math.min(previewScrollTop, maxScrollTop);
     } else {
       const maxScrollTop = Math.max(0, source.scrollHeight - source.clientHeight);
-      source.scrollTop = Math.min(sourceScrollTop, maxScrollTop);
+      source.scrollTop = sourceWasNearBottom || streaming
+        ? maxScrollTop
+        : Math.min(sourceScrollTop, maxScrollTop);
     }
   }
 
@@ -714,14 +1033,24 @@ export function createApp(root: HTMLElement, surface: Surface): void {
     setHidden(diff, !showDiff || !state.session.result);
     byId('toggleDiff').textContent = copy(showDiff ? 'hideDiff' : 'diff');
     if (!showDiff || !state.session.result) return;
-    diff.replaceChildren();
-    diffLines(state.session.baselineInput, state.session.result).forEach((line) => {
-      const element = document.createElement('span');
-      element.className = 'diff-line';
-      element.dataset.kind = line.kind;
-      element.textContent = line.text || ' ';
-      diff.append(element);
-    });
+    const request = ++diffRequest;
+    const baseline = state.session.baselineInput;
+    const result = state.session.result;
+    void (diffModulePromise ??= import('../shared/diff'))
+      .then(({ diffLines }) => {
+        if (request !== diffRequest || !showDiff) return;
+        diff.replaceChildren();
+        diffLines(baseline, result).forEach((line) => {
+          const element = document.createElement('span');
+          element.className = 'diff-line';
+          element.dataset.kind = line.kind;
+          element.textContent = line.text || ' ';
+          diff.append(element);
+        });
+      })
+      .catch(() => {
+        diffModulePromise = undefined;
+      });
   }
 
   function renderFiles(): void {
@@ -759,42 +1088,115 @@ export function createApp(root: HTMLElement, surface: Surface): void {
     });
   }
 
+  function resolveCurrentVersionId(): string | undefined {
+    const versions = state.session.versions;
+    if (!versions.length) return undefined;
+    if (activeVersionId && versions.some((version) => version.id === activeVersionId)) {
+      return activeVersionId;
+    }
+    const currentResult = state.session.result;
+    if (currentResult) {
+      const matched = versions.find(
+        (version) =>
+          version.result === currentResult && version.baseline === state.session.baselineInput
+      ) ?? versions.find((version) => version.result === currentResult);
+      if (matched) return matched.id;
+    }
+    return undefined;
+  }
+
   function renderHistory(): void {
     const list = byId('historyList');
+    const summaryBadge = byId('currentVersionBadge');
     list.replaceChildren();
-    if (!state.session.versions.length) {
+    const versions = [...state.session.versions]
+      .sort((left, right) => right.createdAt - left.createdAt)
+      .slice(0, MAX_VERSIONS);
+    if (!versions.length) {
+      setHidden(summaryBadge, true);
       const empty = document.createElement('div');
       empty.className = 'empty-state';
       empty.textContent = copy('noVersions');
       list.append(empty);
       return;
     }
-    state.session.versions.forEach((version) => {
+
+    const currentVersionId = resolveCurrentVersionId();
+    const total = versions.length;
+    const countLabel = `${total}/${MAX_VERSIONS}`;
+    const currentIndex = currentVersionId
+      ? versions.findIndex((version) => version.id === currentVersionId)
+      : -1;
+    if (currentIndex >= 0) {
+      const current = versions[currentIndex];
+      const statusLabel = state.session.resultDirty
+        ? copy('currentVersionEdited')
+        : copy('currentVersion');
+      summaryBadge.textContent = `${statusLabel} · ${formatRecordDate(current.createdAt)} · ${TIER_DEFINITIONS[current.tier].label[uiLanguage()]} · ${countLabel}`;
+      setHidden(summaryBadge, false);
+    } else if (state.session.result.trim()) {
+      summaryBadge.textContent = `${copy('currentVersionEdited')} · ${countLabel}`;
+      setHidden(summaryBadge, false);
+    } else {
+      summaryBadge.textContent = countLabel;
+      setHidden(summaryBadge, false);
+    }
+
+    versions.forEach((version) => {
+      const dateLabel = formatRecordDate(version.createdAt);
+      const isCurrent = version.id === currentVersionId;
       const row = document.createElement('div');
       row.className = 'history-item';
+      row.dataset.current = String(isCurrent);
       const text = document.createElement('div');
       text.style.minWidth = '0';
       const title = document.createElement('div');
       title.className = 'history-title';
-      title.textContent = version.input.slice(0, 96) || '(empty)';
+      title.textContent = `${dateLabel} · ${version.input.slice(0, 96) || '(empty)'}`;
       const meta = document.createElement('div');
       meta.className = 'history-meta';
-      meta.textContent = `${TIER_DEFINITIONS[version.tier].label[uiLanguage()]} · ${new Date(version.createdAt).toLocaleTimeString()}`;
+      meta.textContent = TIER_DEFINITIONS[version.tier].label[uiLanguage()];
+      if (isCurrent) {
+        const badge = document.createElement('span');
+        badge.className = 'history-badge';
+        badge.textContent = state.session.resultDirty
+          ? copy('currentVersionEdited')
+          : copy('currentVersion');
+        meta.append(' ', badge);
+      }
       text.append(title, meta);
+      const actions = document.createElement('div');
+      actions.className = 'history-actions';
       const restore = document.createElement('button');
       restore.type = 'button';
       restore.className = 'ghost-button';
-      restore.textContent = uiLanguage() === 'zh' ? '恢复' : 'Restore';
+      restore.disabled = isCurrent && !state.session.resultDirty;
+      restore.textContent = isCurrent && !state.session.resultDirty
+        ? copy('currentVersion')
+        : copy('restoreVersion');
       restore.addEventListener('click', () => {
+        activeVersionId = version.id;
         state.session.baselineInput = version.baseline;
         state.session.currentInput = version.input;
         state.session.result = version.result;
-        state.session.resultDirty = true;
+        state.session.resultDirty = false;
         state.session.memoryResetPending = true;
         queueSessionSave();
         render();
       });
-      row.append(text, restore);
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'ghost-button history-delete';
+      remove.setAttribute('aria-label', `${copy('deleteVersion')} ${dateLabel}`);
+      remove.textContent = copy('deleteVersion');
+      remove.addEventListener('click', () => {
+        if (activeVersionId === version.id) activeVersionId = undefined;
+        state.session.versions = state.session.versions.filter((item) => item.id !== version.id);
+        persistSessionNow();
+        renderHistory();
+      });
+      actions.append(restore, remove);
+      row.append(text, actions);
       list.append(row);
     });
   }
@@ -844,6 +1246,7 @@ export function createApp(root: HTMLElement, surface: Surface): void {
     renderResult();
     renderRun();
     renderDiff();
+    renderHistory();
     renderContext();
     renderSettings();
     byId<HTMLButtonElement>('openWorkspace').hidden = surface === 'workspace';
@@ -954,6 +1357,7 @@ export function createApp(root: HTMLElement, surface: Surface): void {
     state.session = createDefaultSession();
     state.running = false;
     optimisticRunning = false;
+    activeVersionId = undefined;
     showDiff = false;
     render();
   }
@@ -980,26 +1384,35 @@ export function createApp(root: HTMLElement, surface: Surface): void {
     }
     const original = byId<HTMLTextAreaElement>('originalInput').value;
     const result = byId<HTMLTextAreaElement>('resultSource').value;
-    const currentInput = state.session.memoryResetPending
-      ? state.session.currentInput
-      : result.trim()
-        ? result
-        : original;
+    const useEditedResult =
+      !state.session.memoryResetPending && state.session.resultDirty && Boolean(result.trim());
+    const currentInput = useEditedResult ? result : original;
     state.session = {
       ...state.session,
       baselineInput: original,
       currentInput,
       result,
-      resultDirty: result.trim() !== state.session.result.trim()
+      resultDirty: useEditedResult,
+      lastRun: undefined
     };
-    await send({ type: 'save-session', session: state.session });
-    optimisticRunning = true;
-    render();
-    const response = await send({ type: 'start-run', tier: selectedTier, session: state.session });
-    if (!response.ok) {
-      optimisticRunning = false;
-      showToast(response.message ?? 'Could not start optimization.', 'error');
+    ensurePortConnected();
+    startingOptimisticRun = true;
+    try {
+      await send({ type: 'save-session', session: state.session });
+      activeVersionId = undefined;
+      optimisticRunning = true;
+      optimisticStartedAt = Date.now();
+      lastRunUpdateAt = Date.now();
       render();
+      const response = await send({ type: 'start-run', tier: selectedTier, session: state.session });
+      if (!response.ok) {
+        optimisticRunning = false;
+        optimisticStartedAt = undefined;
+        showToast(response.message ?? 'Could not start optimization.', 'error');
+        render();
+      }
+    } finally {
+      startingOptimisticRun = false;
     }
   }
 
@@ -1101,10 +1514,28 @@ export function createApp(root: HTMLElement, surface: Surface): void {
       const hadResult = Boolean(state.session.result);
       state.session.baselineInput = value;
       state.session.currentInput = value;
+      state.session.resultDirty = false;
       if (hadResult) state.session.memoryResetPending = true;
       persistSessionNow();
+      renderPromptInput();
+      renderResult();
       renderRun();
       resizeEditors();
+    });
+    byId('clearInput').addEventListener('click', () => {
+      if (!state.session.baselineInput && !state.session.result) return;
+      activeVersionId = undefined;
+      state.session.baselineInput = '';
+      state.session.currentInput = '';
+      state.session.result = '';
+      state.session.resultDirty = false;
+      state.session.memoryResetPending = true;
+      state.session.lastRun = undefined;
+      showDiff = false;
+      persistSessionNow();
+      render();
+      byId<HTMLTextAreaElement>('originalInput').focus();
+      showToast(copy('inputCleared'), 'info');
     });
     byId<HTMLSelectElement>('tierSelect').addEventListener('change', (event) => {
       selectedTier = (event.target as HTMLSelectElement).value as TierId;
@@ -1122,6 +1553,7 @@ export function createApp(root: HTMLElement, surface: Surface): void {
       state.session.resultDirty = true;
       persistSessionNow();
       renderResult();
+      renderHistory();
       renderRun();
     });
     byId('previewMode').addEventListener('click', () => {
@@ -1144,6 +1576,7 @@ export function createApp(root: HTMLElement, surface: Surface): void {
     });
     byId('clearResult').addEventListener('click', () => {
       if (!state.session.result) return;
+      activeVersionId = undefined;
       state.session.result = '';
       state.session.currentInput = state.session.baselineInput;
       state.session.resultDirty = false;
@@ -1186,7 +1619,7 @@ export function createApp(root: HTMLElement, surface: Surface): void {
     });
     byId('sceneOverride').addEventListener('change', (event) => {
       state.session.sceneOverride = (event.target as HTMLSelectElement).value as SessionState['sceneOverride'];
-      queueSessionSave();
+      persistSessionNow();
     });
     byId('outputLanguageOverride').addEventListener('change', (event) => {
       state.session.outputLanguageOverride = (event.target as HTMLSelectElement).value as SessionState['outputLanguageOverride'];
@@ -1290,28 +1723,104 @@ export function createApp(root: HTMLElement, surface: Surface): void {
     });
   }
 
-  port.onMessage.addListener((message: ServerMessage) => {
+  function handlePortMessage(message: ServerMessage): void {
     if (message.type === 'state') {
+      if (startingOptimisticRun && !message.state.running) {
+        // Ignore the broadcast triggered by our own pre-run save-session before start-run kicks off.
+        return;
+      }
+      const unchanged =
+        !portHydrated &&
+        !message.state.running &&
+        JSON.stringify(message.state) === JSON.stringify(state);
+      portHydrated = true;
+      if (unchanged) return;
       state = message.state;
+      if (
+        activeVersionId &&
+        !state.session.versions.some((version) => version.id === activeVersionId)
+      ) {
+        activeVersionId = undefined;
+      }
       selectedTier = state.settings.defaultTier;
       optimisticRunning = state.running;
+      if (!state.running) optimisticStartedAt = undefined;
+      lastRunUpdateAt = Date.now();
       render();
     } else if (message.type === 'run-state') {
+      lastRunUpdateAt = Date.now();
       state.session.lastRun = message.run;
       state.running = message.run.status === 'running';
       optimisticRunning = state.running;
+      if (!state.running) optimisticStartedAt = undefined;
       if (message.run.status === 'succeeded' && message.run.output) {
         state.session.result = message.run.output;
         state.session.currentInput = message.run.output;
         state.session.resultDirty = false;
+        renderPromptInput();
+        renderRun();
+        renderResult();
+      } else if (message.run.status === 'failed' && message.run.output) {
+        // Preserve any generated/repaired draft so the user can inspect or copy it.
+        state.session.result = message.run.output;
+        state.session.resultDirty = true;
+        renderPromptInput();
+        renderRun();
+        renderResult();
+      } else if (message.run.status === 'running') {
+        scheduleStreamRender();
+      } else {
+        renderPromptInput();
+        renderRun();
+        renderResult();
       }
-      renderPromptInput();
-      renderRun();
-      renderResult();
     } else if (message.type === 'toast') {
-      if (message.level === 'error') optimisticRunning = false;
+      if (message.level === 'error') {
+        optimisticRunning = false;
+        optimisticStartedAt = undefined;
+      }
       showToast(message.message, message.level);
       renderRun();
+    }
+  }
+
+  function ensurePortConnected(): void {
+    if (port) return;
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = undefined;
+    }
+    try {
+      const nextPort = chrome.runtime.connect({ name: `prompt-forge-${surface}` });
+      port = nextPort;
+      nextPort.onMessage.addListener(handlePortMessage);
+      nextPort.onDisconnect.addListener(() => {
+        if (port === nextPort) port = undefined;
+        if (!reconnectTimer) {
+          reconnectTimer = setTimeout(() => {
+            reconnectTimer = undefined;
+            if (optimisticRunning || state.running) ensurePortConnected();
+          }, 800);
+        }
+      });
+    } catch {
+      port = undefined;
+    }
+  }
+
+  window.addEventListener('pagehide', () => {
+    syncProgressTimer(false);
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = undefined;
+    }
+    if (streamRenderFrame !== undefined) {
+      window.cancelAnimationFrame(streamRenderFrame);
+      streamRenderFrame = undefined;
+    }
+    if (previewRenderFrame !== undefined) {
+      window.cancelAnimationFrame(previewRenderFrame);
+      previewRenderFrame = undefined;
     }
   });
 
@@ -1327,7 +1836,20 @@ export function createApp(root: HTMLElement, surface: Surface): void {
   });
   bindEvents();
   render();
-  void refreshState().catch((error: unknown) => {
-    showToast(error instanceof Error ? error.message : 'Could not load extension state.', 'error');
+
+  // Hydrate directly from extension storage so the popup renders immediately without waiting
+  // for a sleeping MV3 service worker to cold-start, then connect the live port after first paint.
+  void getPublicState()
+    .then((initial) => {
+      if (portHydrated || lastRunUpdateAt > 0 || startingOptimisticRun) return;
+      state = initial;
+      selectedTier = state.settings.defaultTier;
+      optimisticRunning = state.running;
+      render();
+    })
+    .catch(() => undefined);
+
+  window.requestAnimationFrame(() => {
+    window.setTimeout(ensurePortConnected, 0);
   });
 }

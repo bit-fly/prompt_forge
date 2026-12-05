@@ -1,8 +1,19 @@
-export type TierId = 'basic' | 'lite' | 'standard' | 'advanced' | 'publish';
+export type TierId = 'standard' | 'advanced' | 'publish';
 export type LanguageOverride = 'auto' | 'zh' | 'en';
 export type ThemeMode = 'system' | 'light' | 'dark';
-export type SceneOverride = 'auto' | 'software' | 'game' | 'generic';
+export type SceneId =
+  | 'software'
+  | 'video'
+  | 'product'
+  | 'writing'
+  | 'analysis'
+  | 'marketing'
+  | 'learning'
+  | 'game'
+  | 'generic';
+export type SceneOverride = 'auto' | SceneId;
 export type RunStatus = 'idle' | 'running' | 'succeeded' | 'failed' | 'cancelled';
+export type RunPhase = 'planning' | 'waiting' | 'thinking' | 'streaming' | 'repairing';
 export type StageStatus = 'pending' | 'running' | 'done' | 'skipped' | 'failed';
 
 export interface ReferenceFile {
@@ -86,20 +97,24 @@ export interface StageState {
   status: StageStatus;
   startedAt?: number;
   elapsedMs?: number;
+  cached?: boolean;
 }
 
 export interface RunState {
   id: string;
   status: RunStatus;
+  phase?: RunPhase;
   tier: TierId;
   stages: StageState[];
   currentStageId?: string;
   startedAt: number;
   updatedAt: number;
+  lastActivityAt?: number;
+  receivedChars?: number;
   callCount: number;
   callCap: number;
   detectedLanguage: 'zh' | 'en';
-  detectedScene?: Exclude<SceneOverride, 'auto'>;
+  detectedScene?: SceneId;
   output?: string;
   error?: string;
   warning?: string;
